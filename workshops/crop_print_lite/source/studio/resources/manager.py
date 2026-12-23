@@ -134,6 +134,7 @@ def install(model,report,stop,local=None):
             models.segment(np.full((320,320,3),127,np.uint8),replace(model,path=target))
         finally:
             models.session.cache_clear()
+            models._isnet_net.cache_clear()
         check_cancel(stop)
         if target!=model.path:
             os.replace(target,model.path)
@@ -143,6 +144,7 @@ def install(model,report,stop,local=None):
 def remove(model):
     from studio.detect import models
     models.session.cache_clear()
+    models._isnet_net.cache_clear()
     model.path.unlink(missing_ok=True)
     enable(model,True)
     _checked.cache_clear()

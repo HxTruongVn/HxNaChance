@@ -1,4 +1,4 @@
-"""The app uses auto/manual. The CLI can also select one registered adapter."""
+"""Document detection modes for the desktop UI and CLI."""
 import cv2
 import numpy as np
 from . import models
@@ -18,7 +18,12 @@ def gather_candidates(image,template_name,model_key='auto',custom=None):
         rgb=cv2.cvtColor(image,cv2.COLOR_GRAY2RGB if image.ndim==2 else cv2.COLOR_BGR2RGB)
     except (DocumentScanError,cv2.error) as exc:
         return [],[str(exc)]
+    if model_key in ('opencv', 'ensemble'):
+        from .voting import gather_candidates as vote
+        return vote(image, template_name, model_key)
     chain=models.active()
+    if model_key == 'auto' and not chain:
+        return gather_candidates(image, template_name, 'opencv', custom)
     if model_key!='auto':
         chain=[m for m in chain if m.key==model_key]
     best=None

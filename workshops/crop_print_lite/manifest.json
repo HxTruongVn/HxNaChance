@@ -1,7 +1,7 @@
 {
   "workshop_id": "crop_print_lite",
-  "version": "1.0.0",
-  "description": "Cắt ảnh, chỉnh phối cảnh, xếp phôi và in. Mô hình nhận diện tải theo nhu cầu.",
+  "version": "1.1.0",
+  "description": "Cắt ảnh, chỉnh phối cảnh, xếp phôi và in. Dò khung OpenCV ngoại tuyến, bỏ phiếu và AI tùy chọn.",
   "resource_contract_version": 1,
   "self_hosted": true,
   "launcher": {

@@ -37,3 +37,17 @@ MAX_OUTPUT_DIMENSION = 16000
 MAX_OUTPUT_PIXELS = 160_000_000
 MAX_SOURCE_PIXELS = 120_000_000
 Image.MAX_IMAGE_PIXELS = MAX_SOURCE_PIXELS
+
+# Optional detectors used only by ensemble mode.
+MODEL_SPECS: dict[str, dict] = {
+    "u2net": {"label": "u2net", "kind": "mask", "tier": 0, "weight": 1.0},
+    "isnet-general-use": {"label": "isnet", "kind": "mask", "tier": 0, "weight": 1.0},
+    "birefnet-general-lite": {"label": "BiRefNet", "kind": "mask", "tier": 1, "weight": 1.2},
+    "docaligner": {"label": "DocAligner", "kind": "corners", "tier": 1, "weight": 0.7},
+}
+AI_LABELS: dict[str, str] = {k: v["label"] for k, v in MODEL_SPECS.items()}
+ENSEMBLE_KEYS = tuple(k for k, v in MODEL_SPECS.items() if v["tier"] == 0)
+
+# DocAligner (heatmap 4 góc tài liệu): chạy trực tiếp file ONNX bằng onnxruntime, không cần gói docaligner/capybara.
+DOCALIGNER_FILE = "fastvit_sa24_h_e_bifpn_256_fp32.onnx"
+DOCALIGNER_INPUT = 256

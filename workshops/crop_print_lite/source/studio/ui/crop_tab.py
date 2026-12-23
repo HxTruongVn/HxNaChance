@@ -263,7 +263,9 @@ class CropTabWidget(QWidget):
         self.cb_model = QComboBox()
         self.cb_model.addItem("Tự động", "auto")
         self.cb_model.addItem("Thủ công", "manual")
-        self.cb_model.insertSeparator(2)
+        self.cb_model.addItem("OpenCV · không cần AI", "opencv")
+        self.cb_model.addItem("Tổng hợp · bỏ phiếu", "ensemble")
+        self.cb_model.insertSeparator(4)
         self.cb_model.addItem("＋ Thêm mô hình…", "manage")
         self._mode_index = 0
         self.cb_model.setCurrentIndex(0)
@@ -428,8 +430,12 @@ class CropTabWidget(QWidget):
         sess = load_session()
         if sess.get("crop_out_dir"):
             self.ed_out.setText(str(sess["crop_out_dir"]))
-        if not models.active() or sess.get("crop_mode")=="manual":
-            self.cb_model.setCurrentIndex(1)
+        mode = sess.get("crop_mode", "auto")
+        if mode not in ("auto", "manual", "opencv", "ensemble"):
+            mode = "auto"
+        if mode == "auto" and not models.active():
+            mode = "opencv"
+        self.cb_model.setCurrentIndex(self.cb_model.findData(mode))
         if sess.get("crop_template_masklab"):
             self.cb_tmpl.setCurrentText(str(sess["crop_template_masklab"]))
         if sess.get("crop_dpi"):
@@ -627,7 +633,11 @@ class CropTabWidget(QWidget):
         dialog = ModelManager(self)
         dialog.exec()
         if dialog.changed:
-            target = 1 if not models.active() else (0 if not before else self.cb_model.currentIndex())
+            target = self.cb_model.currentIndex()
+            if not models.active() and self._model_key() == "auto":
+                target = self.cb_model.findData("opencv")
+            elif models.active() and not before and self._model_key() == "opencv":
+                target = 0
             if target != self.cb_model.currentIndex():
                 self.cb_model.setCurrentIndex(target)
             else:
@@ -643,15 +653,15 @@ class CropTabWidget(QWidget):
             self.chk_isnet.setChecked(False)
             self.chk_isnet.blockSignals(False)
         if not active and self._model_key()=="auto" and not self.chk_full.isChecked():
-            self.cb_model.setCurrentIndex(1)
+            self.cb_model.setCurrentIndex(self.cb_model.findData("opencv"))
             return
         self.chk_isnet.setEnabled(available and self._model_key()=="auto" and not self.chk_full.isChecked())
         self.btn_auto.setEnabled(self._model_key()=="auto" and not self.auto_running and not (self.chk_isnet.isChecked() and not self.chk_full.isChecked()))
 
     def change_mode(self, index):
         if self.cb_model.currentData()=="auto" and not models.active() and not self.chk_full.isChecked():
-            self.cb_model.setCurrentIndex(1)
-            self._emit_status("Mở Quản lý mô hình để cài hoặc bật nhận diện.")
+            self.cb_model.setCurrentIndex(self.cb_model.findData("opencv"))
+            self._emit_status("Đang dùng OpenCV. Mở Quản lý mô hình để bật AI.")
             return
         if self.cb_model.currentData() != "manage":
             self._mode_index = index
@@ -665,8 +675,8 @@ class CropTabWidget(QWidget):
             return
         if models.extra:
             models.extra = None
-            if not models.active():self.cb_model.setCurrentIndex(1)
-            self.cb_model.setItemText(3, "＋ Thêm mô hình…")
+            if not models.active():self.cb_model.setCurrentIndex(self.cb_model.findData("opencv"))
+            self.cb_model.setItemText(self.cb_model.findData("manage"), "＋ Thêm mô hình…")
         else:
             path, _ = QFileDialog.getOpenFileName(self, "Mô hình phân vùng U²-Net 320×320", "", "ONNX (*.onnx)")
             if not path:
@@ -681,7 +691,7 @@ class CropTabWidget(QWidget):
             except Exception as exc:
                 QMessageBox.warning(self, "Không nạp được mô hình", str(exc))
                 return
-            self.cb_model.setItemText(3, "Gỡ khỏi phiên · " + models.extra.path.name)
+            self.cb_model.setItemText(self.cb_model.findData("manage"), "Gỡ khỏi phiên · " + models.extra.path.name)
             if self._mode_index != 0:
                 self.cb_model.setCurrentIndex(0)
                 return
@@ -1058,7 +1068,7 @@ class CropTabWidget(QWidget):
             self._emit_status("Chưa có ảnh.")
             return
         try:
-            if self._model_key()=="auto" and not it.cands and not it.touched:
+            if self._model_key() != "manual" and not it.cands and not it.touched:
                 self._emit_status("Chưa có khung nhận diện. Hãy kéo góc hoặc chọn Cả ảnh trước khi lưu.")
                 return
             out = self._save_item(it, self.cur_img, it.quad)
