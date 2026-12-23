@@ -15,7 +15,7 @@ Luồng:
         │                           │               ↓
     YES ↓                           └──────────────┘
                                            ↓
-                                    Run main.py
+                                    Run Qt Main UI (PySide6)
 
 Nguyên tắc Bootstrap:
 - Nhỏ, không phụ thuộc module nghiệp vụ
@@ -82,7 +82,7 @@ log = logging.getLogger("nachance_boot")  # cấu hình thật sự ở setup_lo
 
 def check_environment() -> dict:
     """Kiểm tra trạng thái môi trường hiện tại.
-    
+
     Returns:
         dict: {
             'can_run': bool,
@@ -99,7 +99,7 @@ def check_environment() -> dict:
         project_root = locate_project_root()
         if str(project_root) not in sys.path:
             sys.path.insert(0, str(project_root))
-        
+
         # Thử import runtime_manager từ setup package
         try:
             from setup.runtime_manager import RuntimeManager
@@ -118,11 +118,13 @@ def check_environment() -> dict:
                 log.warning(f"⚠️  Không thể import RuntimeManager: {e}")
                 return {
                     "can_run": False,
+                    "core_ready": False,
                     "can_run_lite": False,
                     "can_run_full_ai": False,
+                    "workshop_count": 0,
                     "report": None,
                 }
-        
+
         manager = RuntimeManager(weights_dir=str(project_root / "weights"))
         manager.ensure_weights_dir()
         report = manager.detect()
@@ -144,9 +146,13 @@ def check_environment() -> dict:
             log.warning(f"⚠️  Không thể Verify manifest.json từng Workshop: {e}")
 
         return {
-            "can_run": report.can_run_lite,
+            # Core readiness is the only bootstrap gate. `can_run_lite` is a
+            # compatibility projection and must not decide whether App starts.
+            "can_run": report.core_ready,
+            "core_ready": report.core_ready,
             "can_run_lite": report.can_run_lite,
             "can_run_full_ai": report.can_run_full_ai,
+            "workshop_count": report.workshop_count,
             "report": report,
             "workshop_problems": workshop_problems,
         }
@@ -154,8 +160,10 @@ def check_environment() -> dict:
         log.exception("⚠️  Không thể kiểm tra môi trường")
         return {
             "can_run": False,
+            "core_ready": False,
             "can_run_lite": False,
             "can_run_full_ai": False,
+            "workshop_count": 0,
             "report": None,
             "workshop_problems": [],
         }
@@ -163,42 +171,56 @@ def check_environment() -> dict:
 
 def run_setup() -> bool:
     """Chạy setup process.
-    
+
     Returns:
         bool: True nếu setup thành công
     """
     try:
         project_root = locate_project_root()
         sys.path.insert(0, str(project_root))
-        
+
         from setup.installer import SetupInstaller
-        
+
         installer = SetupInstaller(project_root)
         success, message = installer.run()
-        
+
         log.info(f"\n📝 Setup Result: {message}")
         return success
-        
+
     except Exception:
         log.exception("❌ Setup failed with exception")
         return False
 
 
 def run_main():
-    """Chạy app/main.py — ứng dụng chính."""
+    """Chạy canonical PySide6 Qt Main UI trong process con.
+
+    legacy CustomTkinter entry point và không được dùng
+    bởi Qt-primary bootstrap.
+    """
     try:
         project_root = locate_project_root()
-        main_path = project_root / "app" / "main.py"
-        
+        main_path = project_root / "app" / "qt_main.py"
+
         if not main_path.exists():
-            log.error(f"❌ app/main.py không tìm thấy tại {main_path}")
+            log.error(f"❌ app/qt_main.py không tìm thấy tại {main_path}")
             sys.exit(1)
-        
-        # Chạy app/main.py trong process con — nó sẽ tự xử lý venv + imports
-        subprocess.run([sys.executable, str(main_path)], cwd=str(project_root))
-        
+
+        # Run the canonical Qt entry point as a module from the repository root.
+        # Executing app/qt_main.py by file path makes Python use app/ as the
+        # first import path, so `from app.qt_ui import ...` fails with
+        # ModuleNotFoundError: No module named 'app'.
+        result = subprocess.run(
+            [sys.executable, "-u", "-m", "app.qt_main"], cwd=str(project_root)
+        )
+        if result.returncode != 0:
+            log.error(f"❌ Qt Main UI kết thúc với exit code {result.returncode}")
+            raise SystemExit(result.returncode)
+
+    except SystemExit:
+        raise
     except Exception as e:
-        log.error(f"❌ Lỗi khi chạy app/main.py: {e}")
+        log.error(f"❌ Lỗi khi chạy app/qt_main.py: {e}")
         sys.exit(1)
 
 
@@ -233,17 +255,17 @@ def main():
     log = setup_logging(locate_project_root())
 
     print_banner()
-    
+
     # Bước 1: Kiểm tra môi trường
     log.info("\n🔍 Kiểm tra môi trường...")
     env_status = check_environment()
     print_status(env_status)
-    
+
     # Bước 2: Quyết định hành động
     log.info("\n" + "=" * 60)
     if env_status["can_run"]:
         log.info("✅ Môi trường sẵn sàng")
-        if not env_status.get("workshops"):
+        if env_status.get("workshop_count", 0) == 0:
             log.info("   Core Mode — No Workshops")
             log.info("   Không có Workshop nào được phát hiện.")
         elif env_status["can_run_full_ai"]:
@@ -256,7 +278,7 @@ def main():
     else:
         log.warning("⚠️  Môi trường chưa sẵn sàng — cần cài đặt")
         log.info("=" * 60)
-        
+
         # Bước 3: Chạy setup
         if run_setup():
             # Bước 4: Re-check environment
@@ -264,7 +286,7 @@ def main():
             log.info("🔄 Kiểm tra lại sau khi setup...")
             env_status = check_environment()
             print_status(env_status)
-            
+
             if env_status["can_run"]:
                 log.info("\n✅ Setup hoàn thành thành công")
                 log.info("▶️  Khởi động ứng dụng...")

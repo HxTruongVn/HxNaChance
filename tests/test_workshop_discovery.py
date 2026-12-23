@@ -7,6 +7,7 @@ workshops/layout/ui.py (2 Mixin thật) — dùng importorskip thay vì giả
 định môi trường CI luôn có, tránh làm vỡ CI nếu thiếu.
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,7 @@ tk = pytest.importorskip("tkinter", reason="Cần tkinter để import Mixin UI 
 pytest.importorskip("customtkinter", reason="Cần customtkinter để import Mixin UI thật")
 
 from app.workshop_discovery import discover_workshops, WorkshopUI
+from core.workshop_registry import discover_workshops as discover_core_workshops
 
 
 def test_discover_workshops_finds_both_real_workshops():
@@ -27,19 +29,27 @@ def test_discover_workshops_finds_both_real_workshops():
 
 def test_discover_workshops_get_fresh_folder_based_session_order():
     workshops = discover_workshops()
-    # Identity and display name come from the Workshop directory, never from
-    # hard-coded Vietnamese labels or manifest workshop_name/window_title.
-    assert [w.workshop_id for w in workshops] == ["layout", "photo", "repo_intake"]
-    assert [w.workshop_name for w in workshops] == ["layout", "photo", "repo_intake"]
+    # Qt App session contains only approved UI adapters. The legacy Tk intake
+    # remains a Core validation target, but is not loaded as a Qt window.
+    assert [w.workshop_id for w in workshops] == ["frame_finishing", "layout", "photo"]
+    assert [w.workshop_name for w in workshops] == ["frame_finishing", "layout", "photo"]
     assert [w.session_priority for w in workshops] == [0, 1, 2]
     assert [w.window_title for w in workshops] == [
-        "NaChance — layout", "NaChance — photo", "NaChance — repo_intake"
+        "NaChance — frame_finishing", "NaChance — layout", "NaChance — photo"
     ]
+
+
+def test_core_discovery_finds_onboarding_for_validation():
+    descriptors = discover_core_workshops(Path(__file__).resolve().parents[1] / "workshops")
+    assert any(item.workshop_id == "onboarding" for item in descriptors)
 
 
 def test_discover_workshops_mixin_class_has_declared_build_method():
     workshops = discover_workshops()
     for w in workshops:
+        if w.self_hosted:
+            assert w.launcher and w.launcher.get("module")
+            continue
         assert hasattr(w.mixin_class, w.build_method), (
             f"{w.mixin_class} thiếu method {w.build_method} đã khai trong manifest.json")
 
@@ -51,6 +61,8 @@ def test_discover_workshops_menu_fields_present_and_valid():
     workshops = discover_workshops()
     for w in workshops:
         assert w.menu_label, f"{w.workshop_id} thiếu menu_label trong manifest.json"
+        if w.self_hosted:
+            continue
         assert w.menu_build_method, f"{w.workshop_id} thiếu menu_build_method"
         assert hasattr(w.mixin_class, w.menu_build_method), (
             f"{w.mixin_class} thiếu method {w.menu_build_method} đã khai trong manifest.json")
@@ -61,6 +73,8 @@ def test_discover_workshops_open_method_is_declared():
     NaChanceApp phải kế thừa UI mixin của từng Workshop."""
     workshops = discover_workshops()
     for w in workshops:
+        if w.self_hosted:
+            continue
         assert w.open_method, f"{w.workshop_id} thiếu open_method trong manifest.json"
 
 
