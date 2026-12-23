@@ -383,6 +383,9 @@ class QtNaChanceWindow(QMainWindow):
         self._workshop_windows: dict[str, QtWorkshopWindow] = {}
         self._side_panel_windows: dict[str, QtSidePanelWindow] = {}
         self._self_hosted_processes: dict[str, subprocess.Popen[Any]] = {}
+        self._process_timer = QTimer(self)
+        self._process_timer.setInterval(400)
+        self._process_timer.timeout.connect(self._poll_workshop_processes)
         self._workshop_order: list[str] = []
         self._active_workshop_id: str | None = None
         self._active_workshop_index = -1
@@ -1128,6 +1131,10 @@ class QtNaChanceWindow(QMainWindow):
         self.workspace_label.setText(f"WORKSHOP / {workshop_id.upper()}")
 
     def _toggle_workshop_window(self, workshop_id: str) -> None:
+        process = self._self_hosted_processes.get(workshop_id)
+        if process is not None and process.poll() is None:
+            self._close_workshop_by_id(workshop_id)
+            return
         existing = self._workshop_windows.get(workshop_id)
         if existing is not None and existing.isVisible():
             existing.close()
@@ -1140,9 +1147,6 @@ class QtNaChanceWindow(QMainWindow):
         for workshop_id, button in self._workshop_launcher_buttons.items():
             window = self._workshop_windows.get(workshop_id)
             process = self._self_hosted_processes.get(workshop_id)
-            if process is not None and process.poll() is not None:
-                self._self_hosted_processes.pop(workshop_id, None)
-                process = None
             is_open = bool(
                 (window is not None and window.isVisible())
                 or (process is not None and process.poll() is None)
@@ -1204,16 +1208,46 @@ class QtNaChanceWindow(QMainWindow):
         if window is not None:
             window.close()
             return
-        process = self._self_hosted_processes.pop(workshop_id, None)
+        process = self._self_hosted_processes.get(workshop_id)
         if process is not None and process.poll() is None:
-            process.terminate()
-        self._refresh_launcher_buttons()
+            if process.stdin is not None:
+                # EOF asks the independent UI to close and save its session.
+                process.stdin.close()
+            else:
+                process.terminate()
+        self._poll_workshop_processes()
+
+    def _poll_workshop_processes(self) -> None:
+        for name, process in list(self._self_hosted_processes.items()):
+            code = process.poll()
+            if code is None:
+                continue
+            if process.stdin is not None:
+                process.stdin.close()
+            del self._self_hosted_processes[name]
+            self._on_workshop_closed(name)
+            if code:
+                self.log.appendPlainText(f"{name} đã thoát với mã {code}. Kiểm tra nhật ký Workshop.")
+        if not self._self_hosted_processes:
+            self._process_timer.stop()
+
+    def _send_process_command(self, process, action: str, **kwargs) -> bool:
+        if process.stdin is None or process.stdin.closed:
+            return False
+        try:
+            line = json.dumps({"action": action, **kwargs}) + "\n"
+            process.stdin.write(line.encode("utf-8"))
+            process.stdin.flush()
+            return True
+        except OSError:
+            return False
 
     def _launch_self_hosted_workshop(self, workshop_id: str, manifest: dict[str, Any]) -> None:
         """Launch an approved Workshop in its own process, without importing its UI."""
         process = self._self_hosted_processes.get(workshop_id)
         if process is not None and process.poll() is None:
-            self._active_workshop_id = workshop_id
+            self._send_process_command(process, "focus")
+            self._on_workshop_activated(workshop_id)
             self.status_bar.showMessage(f"Workshop {workshop_id} đang chạy độc lập", 3000)
             return
         launcher = manifest.get("launcher") or {}
@@ -1222,14 +1256,20 @@ class QtNaChanceWindow(QMainWindow):
             raise ValueError(f"Launcher self-hosted không hợp lệ cho Workshop '{workshop_id}'")
         env = os.environ.copy()
         env["NACHANCE_CORE_ROOT"] = str(PROJECT_ROOT)
+        controlled = launcher.get("control") == "json-lines-v1"
+        if controlled:
+            env["NACHANCE_CONTROL"] = "json-lines-v1"
         try:
-            process = subprocess.Popen([sys.executable, "-m", str(module)], cwd=str(PROJECT_ROOT), env=env)
+            process = subprocess.Popen(
+                [sys.executable, "-m", str(module)], cwd=str(PROJECT_ROOT), env=env,
+                stdin=subprocess.PIPE if controlled else None, bufsize=0,
+            )
         except OSError as exc:
             raise RuntimeError(f"Không thể khởi chạy Workshop '{workshop_id}': {exc}") from exc
         self._self_hosted_processes[workshop_id] = process
-        self._active_workshop_id = workshop_id
-        self.status_bar.showMessage(f"Đã mở Workshop {workshop_id} ở process độc lập", 4000)
-        self._refresh_launcher_buttons()
+        self._process_timer.start()
+        self._on_workshop_activated(workshop_id)
+        self.status_bar.showMessage(f"Đang mở {workshop_id}. Lần đầu có thể cần cài thư viện.", 8000)
 
     def _open_workshop_window(self, workshop_id: str) -> QtWorkshopWindow | None:
         existing = self._workshop_windows.get(workshop_id)
@@ -2247,9 +2287,9 @@ class QtNaChanceWindow(QMainWindow):
             panel.close()
         for window in list(self._workshop_windows.values()):
             window.close()
-        for process in list(self._self_hosted_processes.values()):
-            if process.poll() is None:
-                process.terminate()
+        self._process_timer.stop()
+        for name in list(self._self_hosted_processes):
+            self._close_workshop_by_id(name)
         self._self_hosted_processes.clear()
         super().closeEvent(event)
 
@@ -2346,6 +2386,10 @@ class QtNaChanceWindow(QMainWindow):
             QMessageBox.information(self, "Workshop Exchange", "Không có Workshop nào khai báo nhận ảnh.")
             return
         target = self._open_workshop_window(str(target_id))
+        process = self._self_hosted_processes.get(str(target_id))
+        if process is not None and self._send_process_command(process, "open", path=str(Path(output).resolve())):
+            self.status_bar.showMessage(f"Đã gửi ảnh tới {target_id}.", 4000)
+            return
         receiver = getattr(target, "receive_input", None)
         if callable(receiver):
             receiver(output)

@@ -115,14 +115,14 @@ def test_qt_window_exposes_main_workshop_tabs():
     window = QtNaChanceWindow()
     assert [window.tabs.tabText(i) for i in range(window.tabs.count())] == ["Core"]
     assert list(window._workshop_launcher_buttons) == [
-        "layout", "onboarding", "photo", "frame_finishing"
+        "layout", "onboarding", "photo", "crop_print_lite", "frame_finishing"
     ]
     assert "frame_finishing" in window._session_workshop_ids()
     assert [action.text().replace("&", "") for action in window.menuBar().actions()] == [
         "File", "Edit", "Pipeline", "Window", "View", "Tool", "Help"
     ]
     assert [button.text() for button in window._workshop_launcher_buttons.values()] == [
-        "OPEN", "OPEN", "OPEN", "OPEN"
+        "OPEN", "OPEN", "OPEN", "OPEN", "OPEN"
     ]
     assert not window.windowIcon().isNull()
     assert not window.findChild(QPushButton, "titleCloseButton")
@@ -469,3 +469,53 @@ def test_qt_layout_preserves_multiple_presets_and_counts(tmp_path):
     assert isinstance(payload, dict)
     window.close()
     app.processEvents()
+
+
+def test_crop_print_lite_control_channel(tmp_path, monkeypatch):
+    import io
+    import subprocess
+    from PIL import Image
+
+    app = QApplication.instance() or QApplication([])
+    window = QtNaChanceWindow()
+    key = "crop_print_lite"
+    button = window._workshop_launcher_buttons[key]
+    launched = []
+
+    class Process:
+        def __init__(self, args, **kwargs):
+            assert args[-1] == "workshops.crop_print_lite.__main__"
+            assert kwargs["stdin"] == subprocess.PIPE
+            assert kwargs["env"]["NACHANCE_CONTROL"] == "json-lines-v1"
+            self.stdin = io.BytesIO()
+            launched.append(self)
+
+        def poll(self):
+            return 0 if self.stdin.closed else None
+
+    monkeypatch.setattr(subprocess, "Popen", Process)
+    try:
+        source = tmp_path / "ảnh thử.png"
+        Image.new("RGB", (12, 12)).save(source)
+        window._latest_output_path = str(source)
+        window._refresh_exchange_targets_qt()
+        combo = window.exchange_target_combo
+        assert combo.findData(key) >= 0
+        combo.setCurrentIndex(combo.findData(key))
+        window._send_core_output_to_workshop_qt()
+        assert button.text() == "CLOSE"
+        window._run_active_workshop_qt()
+        assert len(launched) == 1
+        messages = [json.loads(line) for line in launched[0].stdin.getvalue().splitlines()]
+        assert messages == [{"action": "open", "path": str(source.resolve())}, {"action": "focus"}]
+        button.click()
+        assert launched[0].stdin.closed
+        assert button.text() == "OPEN"
+        button.click()
+        launched[-1].stdin.close()
+        window._poll_workshop_processes()
+        assert window._active_workshop_id is None
+        assert button.text() == "OPEN"
+    finally:
+        window.close()
+        app.processEvents()
