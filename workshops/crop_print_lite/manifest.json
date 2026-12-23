@@ -1,0 +1,18 @@
+{
+  "workshop_id": "crop_print_lite",
+  "version": "1.1.0",
+  "description": "Cắt ảnh, chỉnh phối cảnh, xếp phôi và in. Dò khung OpenCV ngoại tuyến, bỏ phiếu và AI tùy chọn.",
+  "resource_contract_version": 1,
+  "self_hosted": true,
+  "launcher": {
+    "module": "workshops.crop_print_lite.__main__",
+    "callable": "main",
+    "mode": "process",
+    "control": "json-lines-v1"
+  },
+  "environment": {"python_version": ">=3.10", "device_preference": "cpu_only"},
+  "capabilities_required": [],
+  "capabilities_optional": ["document_crop", "perspective_correction", "sheet_layout", "printing"],
+  "io": {"accepts": ["image", "folder"], "produces": ["image"]},
+  "about_file": "ABOUT.md"
+}

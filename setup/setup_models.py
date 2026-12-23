@@ -31,7 +31,7 @@ from pathlib import Path
 # — lúc đó Python không có "parent package", import tương đối crash
 # ngay dòng đầu (ImportError: attempted relative import with no known
 # parent package). Thêm project root vào sys.path rồi dùng import
-# tuyệt đối, đúng pattern đã dùng ở app/main.py.
+# tuyệt đối, đúng pattern đã dùng ở app/qt_main.py.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from setup.venv_bootstrap import PROJECT_ROOT, VENV_DIR, in_venv, ensure_venv_and_reexec
 
@@ -93,6 +93,10 @@ def run_cmd(cmd, desc=""):
     return result.returncode == 0
 
 
+def _core_requirement_file() -> Path:
+    return Path(__file__).parent / "core_requirements.txt"
+
+
 def _workshop_requirement_files():
     workshops_dir = PROJECT_ROOT / "workshops"
     if not workshops_dir.is_dir():
@@ -101,8 +105,14 @@ def _workshop_requirement_files():
 
 
 def install_requirements(cpu_only: bool = False):
-    """Cài dependencies từ requirements.txt do từng Workshop tự quản.
-    Core không giữ danh sách package của Workshop."""
+    """Cài Core requirements trước, rồi mới cài requirements từng Workshop."""
+    core_file = _core_requirement_file()
+    if core_file.is_file():
+        run_cmd(
+            f'"{sys.executable}" -m pip install -r "{core_file}"',
+            "Đang cài dependency của NaChance Core...",
+        )
+
     req_files = _workshop_requirement_files()
     if not req_files:
         print("[Packages] Không có Workshop nào khai báo requirements.txt.")
@@ -387,7 +397,7 @@ def setup_weights(cpu_only: bool = False):
     if failed:
         print(f"⚠ Setup xong nhưng còn {len(failed)} weight chưa tải được — xem link thủ công ở trên.")
     else:
-        print("Setup hoàn tất! Chạy: python main.py")
+        print("Setup hoàn tất! Chạy: python NaChance.py")
     if in_venv():
         print(f"   (nhớ activate virtualenv trước mỗi lần chạy: {VENV_DIR})")
     print("=" * 60)
