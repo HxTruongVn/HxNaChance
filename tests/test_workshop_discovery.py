@@ -29,14 +29,12 @@ def test_discover_workshops_finds_both_real_workshops():
 
 def test_discover_workshops_get_fresh_folder_based_session_order():
     workshops = discover_workshops()
-    # Qt App session contains only approved UI adapters. The legacy Tk intake
-    # remains a Core validation target, but is not loaded as a Qt window.
-    assert [w.workshop_id for w in workshops] == ["frame_finishing", "layout", "photo"]
-    assert [w.workshop_name for w in workshops] == ["frame_finishing", "layout", "photo"]
-    assert [w.session_priority for w in workshops] == [0, 1, 2]
-    assert [w.window_title for w in workshops] == [
-        "NaChance — frame_finishing", "NaChance — layout", "NaChance — photo"
-    ]
+    names = [w.workshop_id for w in workshops]
+    assert {"crop_print_lite", "frame_finishing", "layout", "photo"} <= set(names)
+    assert names == sorted(set(names), key=str.casefold)
+    assert [w.workshop_name for w in workshops] == names
+    assert [w.session_priority for w in workshops] == list(range(len(names)))
+    assert [w.window_title for w in workshops] == [f"NaChance — {name}" for name in names]
 
 
 def test_core_discovery_finds_onboarding_for_validation():

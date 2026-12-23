@@ -28,12 +28,11 @@ def test_discover_workshops_get_fresh_folder_based_session_order():
     workshops = discover_workshops()
     # Identity and display name come from the Workshop directory, never from
     # hard-coded Vietnamese labels or manifest workshop_name/window_title.
-    assert [w.workshop_id for w in workshops] == ["frame_finishing", "layout", "photo"]
-    assert [w.workshop_name for w in workshops] == ["frame_finishing", "layout", "photo"]
-    assert [w.session_priority for w in workshops] == [0, 1, 2]
-    assert [w.window_title for w in workshops] == [
-        "NaChance — frame_finishing", "NaChance — layout", "NaChance — photo"
-    ]
+    expected = ["crop_print_lite", "frame_finishing", "layout", "photo"]
+    assert [w.workshop_id for w in workshops] == expected
+    assert [w.workshop_name for w in workshops] == expected
+    assert [w.session_priority for w in workshops] == list(range(len(expected)))
+    assert [w.window_title for w in workshops] == [f"NaChance — {name}" for name in expected]
 
 
 def test_discover_workshops_mixin_class_has_declared_build_method():

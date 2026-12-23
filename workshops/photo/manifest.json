@@ -56,6 +56,7 @@
   },
   "about_file": "ABOUT.md",
   "io": {
+    "accepts": ["image"],
     "produces": [
       "image"
     ]

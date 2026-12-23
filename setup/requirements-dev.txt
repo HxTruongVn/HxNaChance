@@ -1,3 +1,6 @@
 # Dev / CI — cài sau requirements.txt:
 #   pip install -r requirements.txt -r requirements-dev.txt
 pytest>=8.0.0
+# Integration tests for legacy UI discovery and image processing
+customtkinter
+opencv-python-headless
