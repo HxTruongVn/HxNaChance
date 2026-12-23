@@ -10,7 +10,10 @@ class PipelineStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
-    def _connect(self): return sqlite3.connect(str(self.db_path))
+    def _connect(self):
+        con = sqlite3.connect(str(self.db_path))
+        con.execute("PRAGMA foreign_keys = ON")
+        return con
     def _init_db(self):
         with self._connect() as con:
             con.execute("CREATE TABLE IF NOT EXISTS pipelines (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
@@ -23,7 +26,9 @@ class PipelineStore:
             if pipeline_id is None:
                 cur = con.execute("INSERT INTO pipelines(name, created_at, updated_at) VALUES (?, ?, ?)", (name, now, now)); pipeline_id = int(cur.lastrowid)
             else:
-                con.execute("UPDATE pipelines SET name=?, updated_at=? WHERE id=?", (name, now, pipeline_id))
+                cur = con.execute("UPDATE pipelines SET name=?, updated_at=? WHERE id=?", (name, now, pipeline_id))
+                if cur.rowcount != 1:
+                    raise ValueError(f"Pipeline {pipeline_id} không tồn tại.")
                 con.execute("DELETE FROM pipeline_steps WHERE pipeline_id=?", (pipeline_id,))
             for idx, step in enumerate(steps, 1):
                 con.execute("INSERT INTO pipeline_steps(pipeline_id, step_order, workshop_id, workshop_version, workshop_name, state_json) VALUES (?, ?, ?, ?, ?, ?)", (pipeline_id, idx, step["workshop_id"], step.get("workshop_version"), step.get("workshop_name"), json.dumps(step.get("state") or {}, ensure_ascii=False, sort_keys=True)))
