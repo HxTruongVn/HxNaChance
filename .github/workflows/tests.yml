@@ -31,3 +31,19 @@ jobs:
 
       - name: Run pytest
         run: python -m pytest -q
+
+  workshop-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install Qt and test tools
+        run: python -m pip install -r setup/requirements.txt pytest
+      - name: Test Core startup and standalone workshop lifecycle
+        run: python -m pytest -q tests/qt/test_unified_host.py -k "empty_host or manifest_only_workshop"
