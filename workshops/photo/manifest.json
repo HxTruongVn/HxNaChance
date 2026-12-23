@@ -11,6 +11,7 @@
     "min_ram_gb": 8
   },
   "ui": {
+    "qt_adapter": "photo",
     "_comment": "Core đọc khối này để TỰ PHÁT HIỆN Workshop. module/mixin_class chỉ là entry point tương thích cho UI hiện có; build_method được gọi trong WorkshopWindow, KHÔNG đưa Workshop vào multiple inheritance của NaChanceApp. session_priority chỉ dùng để tạo thứ tự phiên mới lúc khởi động, không lưu trạng thái điều hướng giữa các lần chạy.",
     "module": "workshops.photo.ui",
     "mixin_class": "ProcessTabMixin",

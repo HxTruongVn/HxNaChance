@@ -10,6 +10,7 @@
     "min_ram_gb": 2
   },
   "ui": {
+    "qt_adapter": "layout",
     "_comment": "Core đọc khối này để TỰ PHÁT HIỆN Workshop — không hardcode tên Workshop.",
     "module": "workshops.layout.ui",
     "mixin_class": "LayoutTabMixin",

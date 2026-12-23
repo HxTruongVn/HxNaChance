@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import importlib
-
 from PySide6.QtWidgets import QApplication
 
 from .windows import QtWorkshopWindow
@@ -110,17 +108,10 @@ class WindowManager:
             return None
 
         adapter = self._adapters.get(workshop_id)
-        if adapter:
-            title = adapter.title
-            content = getattr(self, adapter.build)()
-        else:
-            if not descriptor.ui:
-                raise KeyError(f"Workshop '{workshop_id}' không có UI descriptor hợp lệ")
-            module = importlib.import_module(str(descriptor.ui["module"]))
-            mixin_class = getattr(module, str(descriptor.ui["mixin_class"]))
-            build_method = getattr(mixin_class, str(descriptor.ui["build_method"]))
-            title = descriptor.name or workshop_id
-            content = build_method(self)
+        if adapter is None:
+            raise KeyError(f"Workshop '{workshop_id}' không có adapter Qt đã hỗ trợ")
+        title = adapter.title
+        content = getattr(self, adapter.build)()
         window = QtWorkshopWindow(workshop_id, title, content, self)
         window.core_resource_paths = dict(self._core_resource_paths)
         window.apply_theme(self._stylesheet())

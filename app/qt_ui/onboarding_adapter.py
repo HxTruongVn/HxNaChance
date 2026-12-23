@@ -14,6 +14,16 @@ class OnboardingAdapter:
         workshop_menu.addAction("Open Onboarding", lambda: self._open_workshop_window("onboarding"))
         workshop_menu.addAction("Import Workshop ZIP…", self._open_onboarding_import)
 
+    def _snapshot_repo_qt(self):
+        if not hasattr(self, "repo_source"):
+            return None
+        plan = self.repo_plan.currentData()
+        return {
+            "source": self.repo_source.text(),
+            "profile": {key: field.text() for key, field in self.repo_profile_fields.items()},
+            "plan": getattr(plan, "value", plan),
+        }
+
     def _restore_repo_state_qt(self, payload: dict[str, Any]) -> None:
         if hasattr(self, "repo_source"):
             self.repo_source.setText(str(payload.get("source", "")))

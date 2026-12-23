@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -146,11 +146,23 @@ class PipelineController:
             if not accepted:
                 QMessageBox.warning(self, "Pipeline", f"Không thể chạy Workshop chưa được chấp nhận: {step.get('workshop_id')}\\n{reason}")
                 return
+            adapter = self._adapters[str(step["workshop_id"])]
+            if adapter.busy and getattr(self, adapter.busy)():
+                self.status_bar.showMessage(f"Workshop {step['workshop_id']} đang xử lý.", 4000)
+                return
         initial_input = ((steps[0].get("state") or {}).get("pipeline_input") or self._source_path or "").strip()
         if not initial_input or not Path(initial_input).is_file():
             QMessageBox.warning(self, "Pipeline", "Hãy xác định input ban đầu của Core trước khi chạy Pipeline.")
             return
-        self._pipeline_run = {"pipeline": pipeline, "steps": steps, "index": 0, "failed": False, "current_input": initial_input, "outputs": []}
+        try:
+            output_dir = tempfile.mkdtemp(prefix="nachance-pipeline-")
+        except OSError as exc:
+            QMessageBox.warning(self, "Pipeline", f"Không tạo được thư mục kết quả: {exc}")
+            return
+        self._pipeline_run = {
+            "pipeline": pipeline, "steps": steps, "index": 0, "failed": False,
+            "current_input": initial_input, "outputs": [], "output_dir": output_dir,
+        }
         self.status_bar.showMessage(f"Đang chạy Pipeline: {pipeline.get('name', '')}", 4000)
         self._run_next_pipeline_step_qt()
 
@@ -169,27 +181,43 @@ class PipelineController:
         if not current_input or not Path(current_input).is_file():
             self._pipeline_step_failed_qt(f"Không có input hợp lệ cho bước {workshop_id}")
             return
+        adapter = self._adapters[workshop_id]
+        # Workers emit output before their QThread has finished its teardown.
+        # Repeated steps must not replace that workshop's live worker/thread.
+        if adapter.busy and getattr(self, adapter.busy)():
+            QTimer.singleShot(25, self, lambda: self._continue_pipeline_qt(run))
+            return
         try:
             self._open_workshop_window(workshop_id)
             self._apply_pipeline_step_state_qt(workshop_id, step.get("state") or {})
             self._receive_workshop_input_qt(workshop_id, current_input)
             run["index"] += 1
-            getattr(self, self._adapters[workshop_id].pipeline)()
+            run["awaiting_output"] = True
+            getattr(self, adapter.pipeline)()
         except Exception as exc:
             self._pipeline_step_failed_qt(str(exc))
 
     def _pipeline_output_path_qt(self, workshop_id: str, index: int) -> str:
-        return str(Path(os.getenv("TEMP", "/tmp")) / f"nachance_pipeline_{os.getpid()}_{index}_{workshop_id}.png")
+        return str(Path(self._pipeline_run["output_dir"]) / f"{index:03}_{workshop_id}.png")
+
+    def _continue_pipeline_qt(self, expected_run: dict[str, Any]) -> None:
+        if getattr(self, "_pipeline_run", None) is expected_run:
+            self._run_next_pipeline_step_qt()
 
     def _pipeline_worker_finished_qt(self, output: str, detail: str) -> None:
         run = getattr(self, "_pipeline_run", None)
-        if run is None:
+        if run is None or not run.get("awaiting_output", True):
             return
+        if not output or not Path(output).is_file():
+            self._pipeline_step_failed_qt("Workshop không trả về tệp kết quả hợp lệ.")
+            return
+        if "awaiting_output" in run:
+            run["awaiting_output"] = False
         run["current_input"] = output
         run["outputs"].append(output)
         self._latest_output_path = output
         self.log.appendPlainText(f"Pipeline step output: {output} ({detail})")
-        QTimer.singleShot(0, self._run_next_pipeline_step_qt)
+        QTimer.singleShot(0, self, lambda: self._continue_pipeline_qt(run))
 
     def _pipeline_worker_failed_qt(self, trace: str) -> None:
         self._pipeline_step_failed_qt(trace.splitlines()[-1] if trace else "Unknown error")

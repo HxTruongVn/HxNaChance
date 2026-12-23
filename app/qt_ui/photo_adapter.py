@@ -98,11 +98,24 @@ class PhotoAdapter:
 
     def _receive_photo(self, source_path):
         self._photo_source_paths = [source_path]
-        self._source_path = source_path
+        self._photo_source_path = source_path
         if hasattr(self, "photo_input_label"):
             self.photo_input_label.setText(source_path)
         if hasattr(self, "photo_status"):
             self.photo_status.setText(f"Đã nhận output từ Core: {source_path}")
+
+    def _photo_busy_qt(self) -> bool:
+        return self._photo_thread is not None and self._photo_thread.isRunning()
+
+    def _snapshot_photo_qt(self):
+        if not hasattr(self, "photo_preset"):
+            return None
+        return {
+            "preset": self.photo_preset.currentData(),
+            "options": self._photo_options_qt(),
+            "background_mode": self.photo_bg_mode.currentText(),
+            "background_hex": self.photo_bg_hex.text(),
+        }
 
     def _restore_photo_state_qt(self, state):
         if hasattr(self, "photo_preset") and state.get("preset"):
@@ -130,7 +143,7 @@ class PhotoAdapter:
 
     def _run_photo_for_pipeline_qt(self) -> None:
         run = self._pipeline_run
-        if not getattr(self, "_source_path", "") or run is None:
+        if not self._photo_source_path or run is None:
             self._pipeline_step_failed_qt("Photo không có input hợp lệ")
             return
         output = self._pipeline_output_path_qt("photo", run["index"] - 1)
@@ -141,7 +154,7 @@ class PhotoAdapter:
             self.photo_run_button.setEnabled(False)
             self.photo_cancel_button.setEnabled(True)
             self._photo_thread = QThread(self)
-            self._photo_worker = _PhotoWorker(self._photo_engine, self._source_path, output, self.photo_preset.currentData(), self._photo_options_qt(), self._photo_bg_color_qt())
+            self._photo_worker = _PhotoWorker(self._photo_engine, self._photo_source_path, output, self.photo_preset.currentData(), self._photo_options_qt(), self._photo_bg_color_qt())
             self._photo_worker.moveToThread(self._photo_thread)
             self._photo_thread.started.connect(self._photo_worker.run)
             self._photo_worker.finished.connect(self._pipeline_worker_finished_qt)
@@ -290,7 +303,7 @@ class PhotoAdapter:
         paths, _ = QFileDialog.getOpenFileNames(self, "Choose portrait(s)", "", "Images (*.png *.jpg *.jpeg *.bmp)")
         if paths:
             self._photo_source_paths = list(paths)
-            self._source_path = paths[0]
+            self._photo_source_path = paths[0]
             self.photo_input_label.setText(paths[0] if len(paths) == 1 else f"{len(paths)} ảnh đã chọn — ảnh đầu: {Path(paths[0]).name}")
             if self._side_panel_windows.get("photo") is not None:
                 self._request_photo_preview_qt()
@@ -353,12 +366,12 @@ class PhotoAdapter:
 
     def _photo_controls_changed(self, *_args: Any) -> None:
         panel = self._side_panel_windows.get("photo")
-        if panel is None or not panel.isVisible() or not self._source_path:
+        if panel is None or not panel.isVisible() or not self._photo_source_path:
             return
         self._request_photo_preview_qt()
 
     def _request_photo_preview_qt(self) -> None:
-        source = self._source_path
+        source = self._photo_source_path
         if not source or not Path(source).is_file():
             return
         try:
@@ -436,7 +449,7 @@ class PhotoAdapter:
             self._side_panel_windows.pop("photo", None)
             self.photo_preview_button.setText("Open Preview")
             return
-        if not self._source_path:
+        if not self._photo_source_path:
             QMessageBox.warning(self, "Photo Preview", "Choose a portrait first.")
             return
         owner = self._workshop_windows.get("photo")
@@ -445,7 +458,7 @@ class PhotoAdapter:
         panel = QtSidePanelWindow("Photo Preview", owner)
         owner.set_preview_panel(panel)
         panel.apply_theme(self._stylesheet())
-        panel.set_image(self._source_path)
+        panel.set_image(self._photo_source_path)
         self._side_panel_windows["photo"] = panel
         panel.destroyed.connect(self._on_photo_panel_destroyed)
         panel.show()
@@ -503,7 +516,7 @@ class PhotoAdapter:
                 dialog.close()
                 if state["output"]:
                     self._photo_source_paths = state["output"]
-                    self._source_path = state["output"][0]
+                    self._photo_source_path = state["output"][0]
                     self.photo_input_label.setText(state["output"][0] if len(state["output"]) == 1 else f"{len(state['output'])} ảnh đã định hướng")
                     self._run_photo()
                 return
@@ -559,10 +572,12 @@ class PhotoAdapter:
         return str(BusinessOutputStore(self.save_dir).path_for(source_path))
 
     def _run_photo(self) -> None:
-        if not self._source_path:
+        if getattr(self, "_pipeline_run", None) or self._photo_busy_qt():
+            return
+        if not self._photo_source_path:
             QMessageBox.warning(self, "Photo", "Choose a portrait first.")
             return
-        source_path = self._source_path
+        source_path = self._photo_source_path
         output_name_source = source_path
         selected_paths = list(self._photo_source_paths or [source_path])
         if self.photo_confirm_orientation.isChecked() and len(selected_paths) > 1:

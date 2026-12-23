@@ -62,6 +62,16 @@ class LayoutAdapter:
             self.layout_source_label.setText(source_path)
         self._layout_live_preview_qt()
 
+    def _layout_busy_qt(self) -> bool:
+        return self._layout_thread is not None and self._layout_thread.isRunning()
+
+    def _snapshot_layout_qt(self):
+        if not hasattr(self, "layout_preset_vars"):
+            return None
+        state = self._layout_config_qt()
+        state["advanced_expanded"] = self.layout_advanced_body.isVisible()
+        return state
+
     def _restore_layout_state_qt(self, payload: dict[str, Any]) -> None:
         if not hasattr(self, "layout_cfg_vars"):
             return
@@ -459,6 +469,8 @@ class LayoutAdapter:
         self.layout_preview_button.setText("ĐÓNG XEM TRƯỚC")
 
     def _run_layout(self) -> None:
+        if getattr(self, "_pipeline_run", None) or self._layout_busy_qt():
+            return
         sources = [p for p in self.layout_sources if Path(p).is_file()]
         if not sources:
             QMessageBox.warning(self, "Layout", "Chưa chọn ảnh nguồn.")

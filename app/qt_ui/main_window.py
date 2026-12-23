@@ -17,7 +17,7 @@ from app.commands.providers import CoreCommandProvider, PipelineCommandProvider,
 from setup.runtime_manager import RuntimeManager
 from ui.config_store import ConfigStore
 from ui.theme_controller import ThemeController
-from .adapters import BINDINGS
+from .adapters import builtin_binding, is_process_launcher
 from .window_manager import WindowManager
 from .process_manager import ProcessManager
 from .pipeline import PipelineController
@@ -68,6 +68,7 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
         self._weight_worker: _WeightSyncWorker | None = None
         self._core_resource_paths: dict[str, str] = {}
         self._source_path = ""
+        self._photo_source_path = ""
         self._photo_source_paths: list[str] = []
         self._photo_orientation_queue: dict[str, Any] | None = None
         self._workshop_windows: dict[str, QtWorkshopWindow] = {}
@@ -98,13 +99,11 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
         self._command_router = ContextCommandRouter([
             PipelineCommandProvider(), WorkshopCommandProvider(), CoreCommandProvider()
         ])
-        self._discovered_workshops = discover_workshops(PROJECT_ROOT / "workshops", load_ui=False)
-        order = {key: index for index, key in enumerate(BINDINGS)}
-        self._discovered_workshops.sort(key=lambda item: order.get(item.workshop_id, len(order)))
+        self._discovered_workshops = self._discover_qt_workshops()
         self._adapters = {
-            item.workshop_id: BINDINGS[item.workshop_id]
+            item.workshop_id: binding
             for item in self._discovered_workshops
-            if item.workshop_id in BINDINGS and not item.self_hosted
+            if (binding := builtin_binding(item)) is not None
         }
         self._session_order = [item.workshop_id for item in self._discovered_workshops]
         self._active_workshop_index = 0 if self._session_order else -1
@@ -118,6 +117,14 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
         self._install_core_shortcuts_qt()
         self._load_runtime_report()
         self._start_workshop_watcher_qt()
+
+    def _discover_qt_workshops(self):
+        items = (
+            item for item in discover_workshops(PROJECT_ROOT / "workshops", load_ui=False)
+            if builtin_binding(item) is not None or is_process_launcher(item)
+        )
+        # Retain the established launcher order: bundled adapters, then external apps.
+        return sorted(items, key=lambda item: item.self_hosted)
 
     def _build_actions(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
@@ -310,8 +317,8 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
             self._next_workshop_qt()
             return True
         if key == Qt.Key.Key_Escape and not control and not shift and not alt:
-            self._cancel_active_qt()
-            return True
+            if self._cancel_active_qt():
+                return True
         if key == Qt.Key.Key_W and control and not shift and not alt:
             self._close_active_workshop_qt()
             return True
@@ -338,11 +345,12 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
         if adapter and adapter.preview:
             getattr(self, adapter.preview)()
 
-    def _cancel_active_qt(self) -> None:
-        if self._layout_thread is not None and self._layout_thread.isRunning():
-            self._cancel_layout_qt()
-        if self._photo_thread is not None and self._photo_thread.isRunning():
-            self._cancel_photo_qt()
+    def _cancel_active_qt(self) -> bool:
+        adapter = self._adapters.get(self._active_workshop_id)
+        if not (adapter and adapter.cancel and adapter.busy and getattr(self, adapter.busy)()):
+            return False
+        getattr(self, adapter.cancel)()
+        return True
 
     def _shortcut_run_qt(self) -> None:
         context = self._current_command_context()
@@ -403,13 +411,11 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
 
     def _state_payload_qt(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"version": 1, "theme": self._theme_name, "active_workshop": self._active_workshop_id}
-        if hasattr(self, "layout_preset_vars"):
-            payload["layout"] = self._layout_config_qt()
-            payload["layout"]["advanced_expanded"] = self.layout_advanced_body.isVisible()
-        if hasattr(self, "photo_preset"):
-            payload["photo"] = {"preset": self.photo_preset.currentData(), "options": self._photo_options_qt(), "background_mode": self.photo_bg_mode.currentText(), "background_hex": self.photo_bg_hex.text()}
-        if hasattr(self, "repo_source"):
-            payload["onboarding"] = {"source": self.repo_source.text(), "profile": {key: field.text() for key, field in self.repo_profile_fields.items()}, "plan": self.repo_plan.currentData().value if hasattr(self.repo_plan.currentData(), "value") else self.repo_plan.currentData()}
+        for workshop_id, adapter in self._adapters.items():
+            if adapter.snapshot:
+                state = getattr(self, adapter.snapshot)()
+                if state is not None:
+                    payload[workshop_id] = state
         return payload
 
     def _save_current_state(self) -> None:
@@ -482,7 +488,7 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
                 self._source_path = output_path
                 self._latest_output_path = output_path
                 self._restored_state_manifest = manifest
-                workshop_id = manifest.get("workshop_id") or "photo"
+                workshop_id = manifest.get("workshop_id")
                 if workshop_id in self._adapters:
                     self._open_workshop_window(workshop_id)
                     self._apply_pipeline_step_state_qt(workshop_id, manifest.get("workshop_state") or {})
@@ -564,10 +570,7 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
     def _on_theme_change(self, theme_name: str) -> None:
         if theme_name not in self._themes or theme_name == self._theme_name:
             return
-        if self._layout_thread is not None and self._layout_thread.isRunning():
-            QMessageBox.information(self, "Đang xử lý", "Đợi xử lý hiện tại xong rồi đổi giao diện nhé.")
-            return
-        if self._photo_thread is not None and self._photo_thread.isRunning():
+        if any(adapter.busy and getattr(self, adapter.busy)() for adapter in self._adapters.values()):
             QMessageBox.information(self, "Đang xử lý", "Đợi xử lý hiện tại xong rồi đổi giao diện nhé.")
             return
         self._theme_name = theme_name
@@ -782,10 +785,8 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
             return
         adapter = self._adapters.get(wid)
         if adapter and adapter.run:
-            if not getattr(self, "_pipeline_run", None):
+            if not getattr(self, "_pipeline_run", None) and not (adapter.busy and getattr(self, adapter.busy)()):
                 getattr(self, adapter.run)()
-        elif wid in self._self_hosted_processes:
-            self._open_workshop_window(wid)
         else:
             self.status_bar.showMessage(f"{wid} chưa hỗ trợ Run.", 3000)
 
@@ -1101,14 +1102,12 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
         self.exchange_target_combo.clear()
         targets = []
         for item in self._discovered_workshops:
-            manifest_path = PROJECT_ROOT / "workshops" / item.workshop_id / "manifest.json"
-            try:
-                data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                accepts = (data.get("io") or {}).get("accepts") or []
-                if "image" in accepts:
-                    targets.append((item.workshop_id, item.menu_label or item.workshop_name))
-            except (OSError, ValueError, TypeError):
+            accepts = item.io.get("accepts")
+            if not isinstance(accepts, list) or "image" not in accepts:
                 continue
+            adapter = self._adapters.get(item.workshop_id)
+            if (adapter and adapter.receive) or item.launcher.get("control") == "json-lines-v1":
+                targets.append((item.workshop_id, item.menu_label or item.workshop_name))
         for workshop_id, label in targets:
             self.exchange_target_combo.addItem(label, workshop_id)
         if not targets:
@@ -1136,7 +1135,7 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
         QMessageBox.warning(self, "Workshop Exchange", f"Workshop '{target_id}' chưa cung cấp cổng nhận dữ liệu cho Core.")
 
     def _check_workshops_qt(self):
-        found = discover_workshops(PROJECT_ROOT / "workshops", load_ui=False)
+        found = self._discover_qt_workshops()
         current = {item.workshop_id: item for item in self._discovered_workshops}
         if current != {item.workshop_id: item for item in found}:
             self.status_bar.showMessage("Danh sách Workshop đã đổi. Mở lại NaChance để cập nhật.", 8000)

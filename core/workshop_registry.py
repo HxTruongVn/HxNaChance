@@ -32,7 +32,10 @@ def descriptor_from_manifest(manifest: dict[str, Any], manifest_path: Path) -> W
 
     # Current Workshop manifests split capabilities into required/optional.
     # Core exposes one normalized capability tuple while preserving order.
-    capabilities = list(manifest.get("capabilities", []))
+    raw_capabilities = manifest.get("capabilities", [])
+    if not isinstance(raw_capabilities, list):
+        raise WorkshopManifestError("capabilities must be a list")
+    capabilities = list(raw_capabilities)
     for key in ("capabilities_required", "capabilities_optional"):
         values = manifest.get(key, [])
         if values is not None and not isinstance(values, list):
@@ -40,8 +43,6 @@ def descriptor_from_manifest(manifest: dict[str, Any], manifest_path: Path) -> W
         for value in values or []:
             if value not in capabilities:
                 capabilities.append(value)
-    if not isinstance(capabilities, list):
-        raise WorkshopManifestError("capabilities must be a list")
     requirements = manifest.get("requirements", [])
     if not isinstance(requirements, list):
         raise WorkshopManifestError("requirements must be a list")
@@ -49,6 +50,9 @@ def descriptor_from_manifest(manifest: dict[str, Any], manifest_path: Path) -> W
         # The established manifest contract keeps runtime constraints in
         # environment. Expose them to Core as one normalized requirement.
         requirements = [{"kind": "environment", **manifest["environment"]}]
+    about_file = manifest.get("about_file")
+    if about_file is not None and not isinstance(about_file, str):
+        raise WorkshopManifestError("about_file must be a string")
     return WorkshopDescriptor(
         workshop_id=str(workshop_id),
         name=str(name),
@@ -61,9 +65,9 @@ def descriptor_from_manifest(manifest: dict[str, Any], manifest_path: Path) -> W
         launcher=dict(manifest.get("launcher") or {}) if isinstance(manifest.get("launcher"), dict) else {},
         self_hosted=bool(manifest.get("self_hosted", False)),
         legacy_adapter=dict(manifest.get("legacy_adapter") or {}) if isinstance(manifest.get("legacy_adapter"), dict) else {},
-        about_path=(str((manifest_path.parent / manifest["about_file"]).resolve())
-                    if manifest.get("about_file") else ""),
+        about_path=str((manifest_path.parent / about_file).resolve()) if about_file else "",
         execution=dict(manifest.get("execution") or {}) if isinstance(manifest.get("execution"), dict) else {},
+        io=dict(manifest.get("io") or {}) if isinstance(manifest.get("io"), dict) else {},
         manifest_path=str(manifest_path),
         enabled=bool(manifest.get("enabled", True)),
     )
@@ -83,7 +87,7 @@ def discover_workshops(workshops_dir: str | Path) -> tuple[WorkshopDescriptor, .
             if not isinstance(data, dict):
                 raise WorkshopManifestError("manifest root must be an object")
             found.append(descriptor_from_manifest(data, manifest_path))
-        except (OSError, json.JSONDecodeError, WorkshopManifestError) as exc:
+        except (OSError, UnicodeError, json.JSONDecodeError, WorkshopManifestError) as exc:
             found.append(
                 WorkshopDescriptor(
                     workshop_id=manifest_path.parent.name,

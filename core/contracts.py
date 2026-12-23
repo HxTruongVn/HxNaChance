@@ -69,6 +69,7 @@ class WorkshopDescriptor:
     manifest_path: str = ""
     enabled: bool = True
     discovery_error: str | None = None
+    io: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def workshop_name(self) -> str:

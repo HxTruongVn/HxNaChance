@@ -426,10 +426,12 @@ def test_qt_core_exchange_routes_output_to_photo(tmp_path):
     window._latest_output_path = str(source)
     window._open_workshop_window("photo")
     window.exchange_target_combo.setCurrentIndex(window.exchange_target_combo.findData("photo"))
-    if window.exchange_target_combo.currentData() == "photo":
-        window._send_core_output_to_workshop_qt()
-        assert window._source_path == str(source)
-        assert window.photo_input_label.text() == str(source)
+    assert window.exchange_target_combo.currentData() == "photo"
+    window._source_path = "core-original.png"
+    window._send_core_output_to_workshop_qt()
+    assert window._source_path == "core-original.png"
+    assert window._photo_source_path == str(source)
+    assert window.photo_input_label.text() == str(source)
     window.close()
     app.processEvents()
 
@@ -507,7 +509,10 @@ def test_crop_print_lite_control_channel(tmp_path, monkeypatch):
         window._run_active_workshop_qt()
         assert len(launched) == 1
         messages = [json.loads(line) for line in launched[0].stdin.getvalue().splitlines()]
-        assert messages == [{"action": "open", "path": str(source.resolve())}, {"action": "focus"}]
+        assert messages == [{"action": "open", "path": str(source.resolve())}]
+        window._open_workshop_window(key)
+        assert len(launched) == 1
+        assert json.loads(launched[0].stdin.getvalue().splitlines()[-1]) == {"action": "focus"}
         button.click()
         assert launched[0].stdin.closed
         assert button.text() == "OPEN"
