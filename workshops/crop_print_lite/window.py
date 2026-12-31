@@ -1,4 +1,4 @@
-"""PyQt6 process. The original studio package stays independent of NaChance."""
+"""PySide6 process. The original studio package stays independent of NaChance."""
 import json
 import os
 from pathlib import Path
@@ -17,16 +17,21 @@ def read_commands(queue):
 
 def main():
     sys.path.insert(0, str(Path(__file__).resolve().parent / "source"))
-    from PyQt6.QtCore import QTimer
-    from PyQt6.QtWidgets import QApplication
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
     from studio.ui.main_window import HxTruongMainWindow
     from studio.ui.widgets import ComboWheelGuard
 
     app = QApplication([sys.argv[0]])
+    app.setApplicationName("Crop Print")
     app.setStyle("Fusion")
     guard = ComboWheelGuard(app)
     app.installEventFilter(guard)
-    window = HxTruongMainWindow(initial_path=sys.argv[1] if len(sys.argv) > 1 else None)
+    window = HxTruongMainWindow()
+    screen = window.screen().availableGeometry()
+    window.resize(min(window.width(), screen.width()), min(window.height(), screen.height() - 48))
+    if len(sys.argv) > 1:
+        window.crop_tab.load_path(sys.argv[1], reset_output=True)
     commands = SimpleQueue()
 
     def dispatch():
@@ -39,7 +44,7 @@ def main():
             return
         if command["action"] == "open":
             window.tabs.setCurrentWidget(window.crop_tab)
-            window.crop_tab.load_path(command["path"])
+            window.crop_tab.load_path(command["path"], reset_output=True)
         if window.isMinimized():
             window.showNormal()
         window.raise_()
