@@ -21,14 +21,14 @@ def runtime(home: Path, log) -> Path:
     suffix = hashlib.sha256(key.encode()).hexdigest()[:12]
     env = home / (".venv-" + suffix)
     py = env / ("Scripts/python.exe" if WINDOWS else "bin/python")
-    probe = "import sys; assert sys.prefix != sys.base_prefix; import cv2,numpy,PIL,PyQt6.QtWidgets"
+    probe = "import sys; assert sys.prefix != sys.base_prefix; import cv2,numpy,PIL,PySide6.QtWidgets"
     if WINDOWS:
         probe += ",win32print"
     kwargs = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     if py.is_file() and subprocess.call([py, "-I", "-c", probe], **kwargs) == 0:
         return py
     if not (3, 10) <= sys.version_info[:2] <= (3, 12):
-        raise RuntimeError("Cần Python 3.10–3.12 để tạo môi trường Crop_print_Lite.")
+        raise RuntimeError("Cần Python 3.10–3.12 để tạo môi trường Crop Print.")
     lock = home / "setup.lock"
     with lock.open("a+b") as handle:
         if WINDOWS:
@@ -65,7 +65,7 @@ def main() -> int:
             log.flush()
             if WINDOWS:
                 import ctypes
-                ctypes.windll.user32.MessageBoxW(0, f"Không thể mở Crop_print_Lite. Xem {log_path}", "NaChance", 16)
+                ctypes.windll.user32.MessageBoxW(0, f"Không thể mở Crop Print. Xem {log_path}", "NaChance", 16)
             return 1
 
 
