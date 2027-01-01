@@ -431,6 +431,9 @@ class QtNaChanceWindow(QMainWindow):
         if app is not None:
             app.installEventFilter(self)
         self._install_core_shortcuts_qt()
+        from .shortcut_mode import ShortcutMode
+        self.shortcut_mode = ShortcutMode(self)
+        self.status_bar.addPermanentWidget(self.shortcut_mode.label)
         self._load_runtime_report()
         self._start_workshop_watcher_qt()
 
@@ -1313,6 +1316,7 @@ class QtNaChanceWindow(QMainWindow):
             title = descriptor.name or workshop_id
             content = build_method(self)
         window = QtWorkshopWindow(workshop_id, title, content, self)
+        window.statusBar().addPermanentWidget(self.shortcut_mode.new_label(window))
         window.core_resource_paths = dict(self._core_resource_paths)
         window.apply_theme(self._stylesheet())
         self._workshop_windows[workshop_id] = window

@@ -1,5 +1,7 @@
 # NaChance
 
+**F8** bật hoặc tắt phím tắt đơn trong phiên hiện tại. Ô nhập văn bản và số tự tạm ngưng phím đơn. Phím chức năng và tổ hợp Ctrl, Alt vẫn hoạt động. Ứng dụng không đổi trạng thái UniKey. Các cửa sổ Workshop chạy chung với Core dùng chung trạng thái. Ứng dụng mở bằng tiến trình riêng tự quản lý phím tắt.
+
 **Một nền tảng — nhiều Workshop — mỗi Workshop một nhiệm vụ.**
 
 NaChance là nền tảng runtime và orchestration cho các Workshop độc lập.
