@@ -103,8 +103,6 @@ class ThemeMixin:
             child.destroy()
 
         self.configure(fg_color=self.COLORS['bg_dark'])
-        # Giữ cùng thứ tự pack như lúc khởi động: title bar trước, menu sau.
-        # Nếu dựng menu trước, pack của Tk sẽ đặt menu lên trên title sau khi đổi theme.
         self._build_title_bar()
         self._build_menu_bar()
         self._build_main_panel()
