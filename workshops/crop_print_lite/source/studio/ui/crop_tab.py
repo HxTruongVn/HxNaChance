@@ -1,0 +1,1267 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+from dataclasses import dataclass
+from dataclasses import field
+import logging
+from pathlib import Path
+import sqlite3
+from typing import Optional
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QObject
+from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import QProgressBar
+from PySide6.QtGui import QFont
+from PySide6.QtGui import QKeySequence
+from PySide6.QtGui import QShortcut
+from PySide6.QtWidgets import QCheckBox
+from PySide6.QtWidgets import QComboBox
+from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QGridLayout
+from studio.ui.design import section
+from PySide6.QtWidgets import QGroupBox
+from PySide6.QtWidgets import QHBoxLayout
+from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLineEdit
+from PySide6.QtWidgets import QMainWindow
+from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QScrollArea
+from PySide6.QtWidgets import QSizePolicy
+from PySide6.QtWidgets import QSlider
+from PySide6.QtWidgets import QSplitter
+from PySide6.QtWidgets import QTableWidget
+from PySide6.QtWidgets import QTableWidgetItem
+from PySide6.QtWidgets import QVBoxLayout
+from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QHeaderView
+from PySide6.QtWidgets import QAbstractItemView
+from studio.data.crop_history import remember_crop, split_reopened_crops
+from studio.config import DATASET_DIR, SUPPORTED_EXTENSIONS, TEMPLATE_DIMENSIONS_MM
+from studio.data.storage import load_session, save_session
+from studio.data.training import log_training_sample
+from studio.detect.geometry import _expected_aspect, default_quad, quad_issues
+from studio.detect import models
+from studio.detect.documents import document_group
+from studio.detect.geometry import order_points, quad_iou
+from studio.detect.types import DocumentScanError
+from studio.detect.pipeline import _detect_job, can_auto_save
+from studio.imaging.files import crop_and_warp, expand_quad, full_quad, read_rotated, unique_output_path, write_image
+from studio.layout.settings import natural_key, to_px
+from studio.ui.canvas import CropCanvasWidget
+from studio.ui.widgets import NumberSpin, bgr_to_qpixmap
+
+
+# ==========================================================================
+# TAB 1: DUYỆT & CẮT ẢNH (PySide6)
+# ==========================================================================
+STATE_TEXT = {
+    "new": "chưa xem",
+    "review": "⚠ cần duyệt",
+    "done": "✓ đã cắt",
+    "auto": "✓ tự động",
+    "skip": "bỏ qua",
+    "error": "lỗi",
+}
+
+@dataclass
+class CropItem:
+    path: Path
+    state: str = "new"
+    quad: Optional[np.ndarray] = None
+    cands: Optional[list] = None
+    notes: list = field(default_factory=list)
+    sel: int = -1
+    touched: bool = False
+    detecting: bool = False
+    out: Optional[Path] = None
+    rot: int = 0
+    document: int = 0
+    group_id: str = ""
+    group_size: int = 0
+
+
+class _CropSignals(QObject):
+    detected = Signal(int, int, int, str, str, object)
+
+
+class CropTabWidget(QWidget):
+    def __init__(self, initial_path: Optional[str] = None, on_saved=None, on_send_to_grid=None, parent=None,
+                 on_reopen_crops=None):
+        super().__init__(parent)
+        self.on_send_to_grid = on_send_to_grid
+        self.on_saved = on_saved
+        self.on_reopen_crops = on_reopen_crops
+
+        self.items: list[CropItem] = []
+        self.idx = -1
+        self.sid = 0
+        self._config_generation = 0
+        self.cur_img: Optional[np.ndarray] = None
+        self.last_quad: Optional[np.ndarray] = None
+        self.last_shape = None
+        self.auto_running = False
+        self._table_sync = False
+
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(90)
+        self._preview_timer.timeout.connect(self.update_preview)
+
+        self._sig = _CropSignals()
+        self._sig.detected.connect(self.on_detected)
+
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self._build_ui()
+        self._restore_session()
+        self._setup_shortcuts()
+        # Các tùy chọn đầu ra thay đổi trong khi chạy thì dừng batch.
+        for edit in (self.ed_out, self.ed_margin, self.ed_tw, self.ed_th, self.ed_thr):
+            edit.textChanged.connect(lambda _value: self.stop_auto())
+        self.cb_dpi.currentTextChanged.connect(lambda _value: self.stop_auto())
+        for slider in (self.sl_bright, self.sl_contrast):
+            slider.valueChanged.connect(lambda _value: self.stop_auto())
+        self.chk_auto_adj.toggled.connect(lambda _value: self.stop_auto())
+        self.refresh_model_state()
+
+        if initial_path:
+            QTimer.singleShot(180, lambda: self.load_path(initial_path))
+
+    @property
+    def cur(self) -> Optional[CropItem]:
+        return self.items[self.idx] if 0 <= self.idx < len(self.items) else None
+
+    def _build_ui(self):
+        """Three-pane crop workspace: queue | image workspace | output/settings."""
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(8, 8, 8, 8)
+        root_layout.setSpacing(8)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        root_layout.addWidget(splitter, 1)
+
+        # LEFT: source queue and progress
+        left = QWidget()
+        left.setMinimumWidth(220)
+        left_lay = QVBoxLayout(left)
+        left_lay.setContentsMargins(4, 4, 6, 4)
+        left_lay.setSpacing(7)
+        title = QLabel("Danh sách ảnh")
+        title.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        title.setObjectName("heading")
+        left_lay.addWidget(title)
+        self.lbl_progress = QLabel("Đã cắt 0/0 · cần duyệt 0 · bỏ qua 0 · lỗi 0")
+        self.lbl_progress.setWordWrap(True)
+        self.lbl_progress.setObjectName("tag")
+        left_lay.addWidget(self.lbl_progress)
+        self.batch_progress = QProgressBar()
+        self.batch_progress.setTextVisible(False)
+        self.batch_progress.setFixedHeight(5)
+        left_lay.addWidget(self.batch_progress)
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Hiển thị"))
+        self.cb_filter = QComboBox()
+        self.cb_filter.addItems(["Tất cả", "Cần duyệt", "Đã cắt", "Chưa xem", "Lỗi"])
+        self.cb_filter.currentIndexChanged.connect(self.rebuild_table)
+        filter_row.addWidget(self.cb_filter, 1)
+        left_lay.addLayout(filter_row)
+        self.table = QTableWidget(0, 3)
+        self.table.verticalHeader().hide()
+        self.table.setShowGrid(False)
+        self.table.setHorizontalHeaderLabels(["#", "Tên ảnh", "Trạng thái"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self.on_table_select)
+        left_lay.addWidget(self.table, 1)
+        self.sources = left
+        self.splitter = splitter
+        left.setObjectName("sources")
+        splitter.addWidget(left)
+
+        # CENTER: canvas and direct manipulation tools
+        center = QWidget()
+        center_lay = QVBoxLayout(center)
+        center_lay.setContentsMargins(4, 2, 4, 2)
+        center_lay.setSpacing(6)
+        workspace = QHBoxLayout()
+        toolbar = QVBoxLayout()
+        btn_z_out = QPushButton("−")
+        self.lbl_zoom = QLabel("100%")
+        self.lbl_zoom.setMinimumWidth(52)
+        self.lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        btn_z_in = QPushButton("+")
+        btn_fit = QPushButton("Vừa khung (G)")
+        btn_rot_l = QPushButton("Xoay −90° (X)")
+        btn_rot_l.clicked.connect(lambda: self.rotate_image(-90))
+        btn_rot_r = QPushButton("Xoay +90° (C)")
+        btn_rot_r.clicked.connect(lambda: self.rotate_image(90))
+        for w in (btn_z_out, self.lbl_zoom, btn_z_in, btn_fit, btn_rot_l, btn_rot_r):
+            toolbar.addWidget(w, alignment=Qt.AlignmentFlag.AlignHCenter)
+        for button in (btn_fit, btn_rot_l, btn_rot_r):
+            button.setToolTip(button.text())
+        btn_z_in.setToolTip("Phóng to (+)")
+        btn_z_out.setToolTip("Thu nhỏ (-)")
+        btn_fit.setText("Vừa")
+        btn_rot_l.setText("↶")
+        btn_rot_r.setText("↷")
+        for button in (btn_fit, btn_rot_l, btn_rot_r, btn_z_in, btn_z_out):
+            button.setFixedSize(44, 36)
+        toolbar.addStretch(1)
+        workspace.addLayout(toolbar)
+        center_lay.addLayout(workspace, 1)
+        self.canvas = CropCanvasWidget()
+        self.canvas.set_touched_callback(self._mark_touched)
+        self.canvas.quadChanged.connect(self._on_canvas_changed)
+        self.canvas.statusRequested.connect(self._emit_status)
+        workspace.addWidget(self.canvas, 1)
+        btn_z_out.clicked.connect(lambda: self.canvas.zoom_center(0.8))
+        btn_z_in.clicked.connect(lambda: self.canvas.zoom_center(1.25))
+        btn_fit.clicked.connect(self.canvas.refit)
+        hint = QLabel("Kéo góc để chỉnh khung   ·   Lăn chuột để thu phóng")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("font-size: 11px;")
+        center_lay.addWidget(hint)
+        self.lbl_info = QLabel("")
+        self.lbl_info.setWordWrap(True)
+        self.lbl_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+
+        splitter.addWidget(center)
+
+        # RIGHT: output settings, recognition, preview, advanced controls and actions.
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setMinimumWidth(300)
+        right_scroll.setMaximumWidth(430)
+        right = QWidget()
+        right.setObjectName("settings")
+        right_lay = QVBoxLayout(right)
+        right_lay.setContentsMargins(6, 4, 8, 4)
+        right_lay.setSpacing(7)
+        grp_main = QGroupBox("ĐẦU RA && NHẬN DIỆN")
+        g1 = QGridLayout(grp_main)
+        g1.setContentsMargins(9, 12, 9, 9)
+        g1.setVerticalSpacing(7)
+        self.ed_out = QLineEdit()
+        self.ed_out.setPlaceholderText("Thư mục lưu ảnh đã cắt")
+        self.cb_tmpl = QComboBox()
+        self.cb_tmpl.addItems([*TEMPLATE_DIMENSIONS_MM.keys(), "Original ratio"])
+        self.cb_tmpl.setCurrentText("Original ratio")
+        self.cb_tmpl.currentIndexChanged.connect(self.on_options_changed)
+        g1.addWidget(QLabel("Khổ giấy"), 1, 0)
+        g1.addWidget(self.cb_tmpl, 1, 1, 1, 2)
+        self.cb_dpi = QComboBox()
+        self.cb_dpi.addItems(["150", "200", "300", "600"])
+        self.cb_dpi.setCurrentText("300")
+        self.cb_dpi.setEditable(True)
+        self.cb_dpi.currentTextChanged.connect(lambda _t: self._preview_timer.start())
+        g1.addWidget(QLabel("DPI"), 2, 0)
+        g1.addWidget(self.cb_dpi, 2, 1, 1, 2)
+        self.cb_model = QComboBox()
+        self.cb_model.addItem("Tự động", "auto")
+        self.cb_model.addItem("Thủ công", "manual")
+        self.cb_model.addItem("OpenCV · không cần AI", "opencv")
+        self.cb_model.addItem("Tổng hợp · bỏ phiếu", "ensemble")
+        self.cb_model.addItem("Tài liệu · tìm vùng và góc", "document")
+        self.cb_model.insertSeparator(5)
+        self.cb_model.addItem("＋ Thêm mô hình…", "manage")
+        self._mode_index = 0
+        self.cb_model.setCurrentIndex(0)
+        self.cb_model.currentIndexChanged.connect(self.change_mode)
+        g1.addWidget(QLabel("Nhận diện"), 3, 0)
+        g1.addWidget(self.cb_model, 3, 1, 1, 2)
+        self.document_status = QLabel()
+        self.document_status.setWordWrap(True)
+        g1.addWidget(self.document_status, 4, 0, 1, 3)
+        self.chk_full = QCheckBox("Ảnh đã cắt sẵn · chỉ đổi kích thước")
+        self.chk_full.toggled.connect(lambda _on: self.on_options_changed())
+        g1.addWidget(self.chk_full, 6, 0, 1, 3)
+        self.chk_edges = QCheckBox("Hiển thị phân tích đường biên")
+        self.chk_edges.setChecked(False)
+        self.canvas.show_edges = False
+        self.chk_edges.setToolTip("Xanh lá: cạnh theo ảnh · Lam: theo mask · Đỏ: sát mép · Tím: nhiễu · Vàng: giao điểm")
+        self.chk_edges.toggled.connect(self.toggle_edges)
+        self.split_documents = QPushButton()
+        self.split_documents.setObjectName("run")
+        self.split_documents.setToolTip("Mỗi tài liệu thành một dòng để duyệt. Chưa ghi tệp.")
+        self.split_documents.hide()
+        self.split_documents.clicked.connect(self.split_current)
+        right_lay.addWidget(self.split_documents)
+        section(right_lay, "crop", "Quy cách và nhận diện", grp_main)
+
+        grp_adv = QGroupBox("Tùy chọn nâng cao · chỉnh ảnh")
+        g2 = QGridLayout(grp_adv)
+        g2.setContentsMargins(9, 12, 9, 9)
+        g2.setVerticalSpacing(6)
+        self.ed_margin = QLineEdit("0")
+        lbl_margin = QLabel("Lân cận (%)")
+        g2.addWidget(lbl_margin, 0, 0)
+        g2.addWidget(self.ed_margin, 0, 1, 1, 2)
+        self.ed_tw = QLineEdit()
+        self.ed_tw.setPlaceholderText("Rộng cm")
+        self.ed_th = QLineEdit()
+        self.ed_th.setPlaceholderText("Cao cm")
+        lbl_custom_size = QLabel("Kích thước ép buộc (cm)")
+        g2.addWidget(lbl_custom_size, 1, 0, 1, 3)
+        g2.addWidget(self.ed_tw, 2, 0)
+        g2.addWidget(self.ed_th, 2, 1, 1, 2)
+        self.ed_thr = QLineEdit("0.90")
+        lbl_threshold = QLabel("Ngưỡng tự lưu (0–1)")
+        g2.addWidget(lbl_threshold, 3, 0, 1, 2)
+        g2.addWidget(self.ed_thr, 3, 2)
+        self.lbl_bright = QLabel("Độ sáng: 0")
+        self.sl_bright = QSlider(Qt.Orientation.Horizontal)
+        self.sl_bright.setRange(-100, 100)
+        self.sl_bright.setValue(0)
+        self.sl_bright.valueChanged.connect(self.on_adjust_changed)
+        g2.addWidget(self.lbl_bright, 4, 0, 1, 3)
+        g2.addWidget(self.sl_bright, 5, 0, 1, 3)
+        self.lbl_contrast = QLabel("Tương phản: 0")
+        self.sl_contrast = QSlider(Qt.Orientation.Horizontal)
+        self.sl_contrast.setRange(-100, 100)
+        self.sl_contrast.setValue(0)
+        self.sl_contrast.valueChanged.connect(self.on_adjust_changed)
+        g2.addWidget(self.lbl_contrast, 6, 0, 1, 3)
+        g2.addWidget(self.sl_contrast, 7, 0, 1, 3)
+        self.chk_auto_adj = QCheckBox("Tự cân sáng")
+        self.chk_auto_adj.toggled.connect(self.on_adjust_changed)
+        btn_reset_adj = QPushButton("Đặt lại")
+        btn_reset_adj.clicked.connect(self.reset_adjust)
+        g2.addWidget(self.chk_auto_adj, 8, 0, 1, 2)
+        g2.addWidget(btn_reset_adj, 8, 2)
+        self.ed_margin.textChanged.connect(lambda _t: self._preview_timer.start())
+        self.ed_tw.textChanged.connect(lambda _t: self._preview_timer.start())
+        self.ed_th.textChanged.connect(lambda _t: self._preview_timer.start())
+        self.ed_thr.textChanged.connect(lambda _t: self._preview_timer.start())
+        self.chk_log = QCheckBox("Ghi dữ liệu huấn luyện")
+        self.chk_log.setToolTip(f"Lưu ảnh thu nhỏ và 4 góc đã xác nhận vào {DATASET_DIR}")
+        g2.addWidget(self.chk_edges, 9, 0, 1, 3)
+        g2.addWidget(self.chk_log, 10, 0, 1, 3)
+        for field in (self.ed_tw, self.ed_th):
+            field.editingFinished.connect(self.on_options_changed)
+        self.chk_isnet = QCheckBox("Chỉ thử IS-Net · cần duyệt")
+        self.chk_isnet.setToolTip("Dùng riêng IS-Net cho ảnh chưa lưu. Bỏ chọn để trở về tự động.")
+        self.chk_isnet.toggled.connect(self.on_options_changed)
+        g2.addWidget(self.chk_isnet, 11, 0, 1, 3)
+        NumberSpin(self.cb_dpi, 50, 10, 2400)
+        NumberSpin(self.ed_margin, 1, 0, 50)
+        NumberSpin(self.ed_tw, 0.1, 0.5, 200)
+        NumberSpin(self.ed_th, 0.1, 0.5, 200)
+        NumberSpin(self.ed_thr, 0.01, 0.5, 1.0)
+        self.advanced = section(right_lay, "advanced", "Tinh chỉnh nâng cao", grp_adv, False)
+        detail = QGroupBox()
+        QVBoxLayout(detail).addWidget(self.lbl_info)
+        self.details = section(right_lay, "analysis", "Phân tích khung", detail, False)
+
+        preview_group = QGroupBox("Xem trước kết quả")
+        pv_lay = QVBoxLayout(preview_group)
+        self.lbl_res_preview = QLabel("Chưa có khung cắt")
+        self.lbl_res_preview.setMinimumHeight(150)
+        self.lbl_res_preview.setMaximumHeight(220)
+        self.lbl_res_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_res_preview.setStyleSheet("background-color: #202936; color: #bac8d7; border-radius: 5px;")
+        pv_lay.addWidget(self.lbl_res_preview)
+        section(right_lay, "result", "Kết quả sau khi cắt", preview_group)
+
+        self.btn_crop_save = QPushButton("Cắt && lưu   F2")
+        self.btn_crop_save.setToolTip("Cắt và lưu ảnh hiện tại (F2, Ctrl+R hoặc Enter)")
+        self.btn_crop_save.clicked.connect(self.crop_save)
+        nav = QHBoxLayout()
+        btn_prev = QPushButton("◀ Trước")
+        btn_prev.setToolTip("Ảnh trước (A)")
+        btn_prev.clicked.connect(lambda: self.goto(self.idx - 1))
+        btn_skip = QPushButton("Bỏ qua")
+        btn_skip.setToolTip("Bỏ qua ảnh này (W)")
+        btn_skip.clicked.connect(self.skip)
+        btn_next = QPushButton("Sau ▶")
+        btn_next.setToolTip("Ảnh tiếp theo (D)")
+        btn_next.clicked.connect(lambda: self.goto(self.idx + 1))
+        for w in (btn_prev, btn_skip, btn_next): nav.addWidget(w)
+        left_lay.addLayout(nav)
+        edits = QHBoxLayout()
+        btn_reuse = QPushButton("Khung trước")
+        btn_reuse.setToolTip("Dùng lại khung của ảnh vừa cắt (Q)")
+        btn_reuse.clicked.connect(self.reuse_last)
+        btn_def = QPushButton("Mặc định")
+        btn_def.setToolTip("Khôi phục khung mặc định (E)")
+        btn_def.clicked.connect(self.reset_default)
+        btn_undo = QPushButton("Hoàn tác")
+        btn_undo.setToolTip("Hoàn tác chỉnh khung (Z / Ctrl+Z)")
+        btn_undo.clicked.connect(self.undo)
+        for w in (btn_reuse, btn_def, btn_undo): edits.addWidget(w)
+        right_lay.addLayout(edits)
+        btn_full = QPushButton("Lấy cả ảnh (R)")
+        btn_full.clicked.connect(self.use_full_image)
+        right_lay.addWidget(btn_full)
+        auto_row = QHBoxLayout()
+        self.btn_auto = QPushButton("Tự động xử lý loạt…")
+        self.btn_auto.setToolTip("Tự nhận diện và lưu hàng loạt (Ctrl+B)")
+        self.btn_auto.clicked.connect(self.start_auto)
+        self.btn_stop_auto = QPushButton("Dừng")
+        self.btn_stop_auto.setEnabled(False)
+        self.btn_stop_auto.clicked.connect(self.stop_auto)
+        auto_row.addWidget(self.btn_auto, 1)
+        auto_row.addWidget(self.btn_stop_auto)
+        left_lay.addLayout(auto_row)
+        btn_jump = QPushButton("Tới ảnh cần duyệt (F)")
+        btn_jump.clicked.connect(self.jump_review)
+        left_lay.addWidget(btn_jump)
+        if self.on_send_to_grid:
+            send = QPushButton("Sang Xếp phôi →")
+            send.clicked.connect(self.on_send_to_grid)
+            right_lay.addWidget(send)
+        right_lay.addStretch(1)
+        right_scroll.setWidget(right)
+        splitter.addWidget(right_scroll)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([285, 820, 365])
+
+        self.canvas.setToolTip("Phím tắt: Enter/Space cắt+lưu · A/D trước/sau · W bỏ qua · F cần duyệt · Q dùng khung trước · E mặc định · R lấy cả ảnh · Z hoàn tác · G vừa khung · X/C xoay · 1–6 chọn khung · Mũi tên nhích góc")
+
+    def _restore_session(self):
+        sess = load_session()
+        if sess.get("crop_out_dir"):
+            self.ed_out.setText(str(sess["crop_out_dir"]))
+        mode = sess.get("crop_mode", "auto")
+        if mode not in ("auto", "manual", "opencv", "ensemble", "document"):
+            mode = "auto"
+        if mode == "auto" and not (models.active() or models.document_models()):
+            mode = "opencv"
+        self.cb_model.setCurrentIndex(self.cb_model.findData(mode))
+        if sess.get("crop_template_masklab"):
+            self.cb_tmpl.setCurrentText(str(sess["crop_template_masklab"]))
+        if sess.get("crop_dpi"):
+            self.cb_dpi.setCurrentText(str(sess["crop_dpi"]))
+        if "crop_margin" in sess:
+            self.ed_margin.setText(str(sess["crop_margin"]))
+        if "crop_thr" in sess:
+            self.ed_thr.setText(str(sess["crop_thr"]))
+        if "crop_log_opt_in" in sess:
+            self.chk_log.setChecked(bool(sess["crop_log_opt_in"]))
+
+    def save_crop_session(self):
+        save_session({
+            "crop_out_dir": self.ed_out.text().strip(),
+            "crop_mode": self._model_key(),
+            "crop_template_masklab": self.cb_tmpl.currentText(),
+            "crop_dpi": self.cb_dpi.currentText().strip(),
+            "crop_margin": self.ed_margin.text().strip(),
+            "crop_thr": self.ed_thr.text().strip(),
+            "crop_log_opt_in": self.chk_log.isChecked(),
+        })
+
+    def _setup_shortcuts(self):
+        shortcuts = [
+            ("Space", self.crop_save),
+            ("Ctrl+Z", self.undo),
+            ("Tab", lambda: self.cycle_candidate(1)),
+            ("Left", lambda: self.canvas.nudge(-1.0, 0.0)),
+            ("Right", lambda: self.canvas.nudge(1.0, 0.0)),
+            ("Up", lambda: self.canvas.nudge(0.0, -1.0)),
+            ("Down", lambda: self.canvas.nudge(0.0, 1.0)),
+            ("Shift+Left", lambda: self.canvas.nudge(-10.0, 0.0)),
+            ("Shift+Right", lambda: self.canvas.nudge(10.0, 0.0)),
+            ("Shift+Up", lambda: self.canvas.nudge(0.0, -10.0)),
+            ("Shift+Down", lambda: self.canvas.nudge(0.0, 10.0)),
+        ]
+        for seq, fn in shortcuts:
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(fn)
+
+        for digit in "123456":
+            sc = QShortcut(QKeySequence(digit), self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(lambda d=int(digit): self.pick_candidate(d - 1))
+
+    def _emit_status(self, msg: str):
+        win = self.window()
+        if isinstance(win, QMainWindow):
+            win.statusBar().showMessage(msg)
+
+    def _mark_touched(self):
+        if self.cur is not None:
+            self.cur.touched = True
+            self.cur.sel = -1
+            self.canvas.sel = -1
+
+    def _on_canvas_changed(self):
+        self.lbl_zoom.setText(f"{self.canvas.scale * 100:.0f}%")
+        self.update_info()
+        self._preview_timer.start()
+
+    def load_path(self, path_str: str, *, reset_output=False):
+        p = Path(path_str)
+        if p.is_dir():
+            files = sorted(
+                (f for f in p.iterdir() if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS),
+                key=lambda f: natural_key(f.name),
+            )
+            base = p
+        elif p.is_file():
+            files, base = [p], p.parent
+        else:
+            self._emit_status(f"Không tìm thấy: {p}")
+            return
+        self.set_items(files, base, reset_output=reset_output)
+
+    def set_items(self, files, base: Path, *, reset_output=False, force_crop=False):
+        if not files:
+            QMessageBox.warning(self, "Không có ảnh", "Không tìm thấy ảnh hỗ trợ.")
+            return
+        reopened = []
+        if self.on_reopen_crops is not None and not force_crop:
+            reopened, files = split_reopened_crops(files)
+            if not files:
+                self.on_reopen_crops(reopened, 0)
+                return
+        if reset_output:
+            base = Path(files[0]).parent
+            self.ed_out.clear()
+        self.sid += 1
+        self.auto_running = False
+        self.refresh_model_state()
+        self.btn_stop_auto.setEnabled(False)
+        self.items = [CropItem(Path(f)) for f in files]
+        self.idx = -1
+        if not self.ed_out.text().strip():
+            self.ed_out.setText(str(base / "cropped"))
+        self.rebuild_table()
+        self.refresh_progress()
+        self._emit_status(f"Đã nạp {len(self.items)} ảnh. Lưu kết quả tại: {self.ed_out.text()}")
+        self.goto(0)
+        if reopened:
+            self.on_reopen_crops(reopened, len(files))
+
+    def open_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Chọn thư mục ảnh")
+        if d:
+            self.load_path(d, reset_output=True)
+
+    def open_files(self, *, force_crop=False):
+        fs, _ = QFileDialog.getOpenFileNames(
+            self, "Chọn ảnh", "", "Ảnh (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)"
+        )
+        if fs:
+            ordered = sorted((Path(f) for f in fs), key=lambda p: natural_key(p.name))
+            self.set_items(ordered, ordered[0].parent, reset_output=True, force_crop=force_crop)
+
+    def pick_out(self):
+        d = QFileDialog.getExistingDirectory(self, "Thư mục lưu kết quả")
+        if d:
+            self.ed_out.setText(d)
+
+    def _model_key(self) -> str:
+        return str(self.cb_model.currentData() or "auto")
+
+    def read_options(self):
+        try:
+            dpi = int(self.cb_dpi.currentText().strip() or "300")
+        except ValueError as exc:
+            raise DocumentScanError("DPI phải là số nguyên.") from exc
+        if not 10 <= dpi <= 2400:
+            raise DocumentScanError("DPI phải trong khoảng 10–2400.")
+        try:
+            margin = float(self.ed_margin.text().replace(",", ".").strip() or "0")
+        except ValueError as exc:
+            raise DocumentScanError("Vùng lân cận phải là số 0–50.") from exc
+        if not 0 <= margin <= 50:
+            raise DocumentScanError("Vùng lân cận phải trong khoảng 0–50%.")
+        tw, th = self.ed_tw.text().strip(), self.ed_th.text().strip()
+        if not tw and not th:
+            return dpi, margin, None
+        if not tw or not th:
+            raise DocumentScanError("Kích thước ép buộc phải nhập đủ rộng và cao.")
+        try:
+            w_cm, h_cm = float(tw.replace(",", ".")), float(th.replace(",", "."))
+            w, h = to_px(w_cm, "cm", dpi), to_px(h_cm, "cm", dpi)
+        except ValueError as exc:
+            raise DocumentScanError("Kích thước phải là số, đơn vị cm (vd: 8,56 và 5,4).") from exc
+        if w < 2 or h < 2:
+            raise DocumentScanError("Kích thước quá nhỏ.")
+        return dpi, margin, (w, h)
+
+    def adjust_params(self):
+        return int(self.sl_bright.value()), int(self.sl_contrast.value()), bool(self.chk_auto_adj.isChecked())
+
+    def on_adjust_changed(self):
+        b, c, _ = self.adjust_params()
+        self.lbl_bright.setText(f"Độ sáng: {b:+d}" if b else "Độ sáng: 0")
+        self.lbl_contrast.setText(f"Tương phản: {c:+d}" if c else "Tương phản: 0")
+        self._preview_timer.start()
+
+    def reset_adjust(self):
+        self.sl_bright.setValue(0)
+        self.sl_contrast.setValue(0)
+        self.chk_auto_adj.setChecked(False)
+        self.on_adjust_changed()
+
+    def threshold(self) -> float:
+        try:
+            return min(1.0, max(0.5, float(self.ed_thr.text().replace(",", "."))))
+        except ValueError:
+            return 0.90
+
+    def on_options_changed(self):
+        if self.auto_running:
+            self.stop_auto()
+        self._config_generation += 1
+        for i, it in enumerate(self.items):
+            if it.document:
+                continue
+            if it.state=="review" and not it.touched:
+                it.state = "new"
+                self.refresh_row(i)
+            if it.state in ("new", "review", "error", "skip"):
+                it.cands = None
+                it.notes = []
+                if not it.touched:
+                    it.quad = None
+                    it.sel = -1
+        self.refresh_model_state()
+        self.save_crop_session()
+        if self.cur is not None:
+            self.goto(self.idx)
+
+    def toggle_edges(self):
+        self.canvas.show_edges=self.chk_edges.isChecked()
+        self.canvas.update()
+
+    def manage_models(self):
+        if self.auto_running or any(it.detecting for it in self.items):
+            self._emit_status("Chờ nhận diện kết thúc trước khi quản lý mô hình.")
+            return
+        from studio.ui.model_manager import ModelManager
+        before = bool(models.active())
+        had_documents = bool(models.document_models())
+        dialog = ModelManager(self)
+        dialog.exec()
+        if dialog.changed:
+            target = self.cb_model.currentIndex()
+            if models.document_models() and not had_documents and self._model_key() in ("auto", "opencv"):
+                target = self.cb_model.findData("document")
+            elif not (models.active() or models.document_models()) and self._model_key() == "auto":
+                target = self.cb_model.findData("opencv")
+            elif models.active() and not before and self._model_key() == "opencv":
+                target = 0
+            if target != self.cb_model.currentIndex():
+                self.cb_model.setCurrentIndex(target)
+            else:
+                self.on_options_changed()
+        dialog.deleteLater()
+
+    def refresh_model_state(self):
+        active = models.active()
+        docs = models.document_models()
+        self.cb_model.setToolTip(f"{len(docs)} mô hình tài liệu, {len(active)} mô hình tách nền · Cài đặt → Quản lý mô hình")
+        use_docs = self._model_key() == "document" or (self._model_key() == "auto" and bool(docs))
+        self.document_status.setVisible(use_docs and not self.chk_full.isChecked() and not self.chk_isnet.isChecked())
+        missing = [name for key, name in (("boxes", "YOLO11"), ("corners", "DocAligner")) if key not in docs]
+        if missing:
+            self.document_status.setText("Cần duyệt · Bật " + " và ".join(missing) + " trong Quản lý mô hình.")
+        else:
+            self.document_status.setText("YOLO11 · DocAligner · Kiểm tra cạnh")
+        available = any(m.key=="isnet" for m in active)
+        if (not available or self._model_key() != "auto") and self.chk_isnet.isChecked():
+            self.chk_isnet.blockSignals(True)
+            self.chk_isnet.setChecked(False)
+            self.chk_isnet.blockSignals(False)
+        if not (active or docs) and self._model_key()=="auto" and not self.chk_full.isChecked():
+            self.cb_model.setCurrentIndex(self.cb_model.findData("opencv"))
+            return
+        self.chk_isnet.setEnabled(available and self._model_key()=="auto" and not self.chk_full.isChecked())
+        batch = self._model_key() in ("auto", "document") and (
+            self.chk_full.isChecked() or (not self.chk_isnet.isChecked() and (not use_docs or not missing)))
+        self.btn_auto.setEnabled(batch and not self.auto_running)
+
+    def change_mode(self, index):
+        if self.cb_model.currentData()=="auto" and not (models.active() or models.document_models()) and not self.chk_full.isChecked():
+            self.cb_model.setCurrentIndex(self.cb_model.findData("opencv"))
+            self._emit_status("Đang dùng OpenCV. Mở Quản lý mô hình để bật AI.")
+            return
+        if self.cb_model.currentData() != "manage":
+            self._mode_index = index
+            self.on_options_changed()
+            return
+        self.cb_model.blockSignals(True)
+        self.cb_model.setCurrentIndex(self._mode_index)
+        self.cb_model.blockSignals(False)
+        if self.auto_running or any(it.detecting for it in self.items):
+            self._emit_status("Chờ nhận diện xong hoặc dừng xử lý loạt trước khi đổi mô hình.")
+            return
+        if models.extra:
+            models.extra = None
+            if not models.active():self.cb_model.setCurrentIndex(self.cb_model.findData("opencv"))
+            self.cb_model.setItemText(self.cb_model.findData("manage"), "＋ Thêm mô hình…")
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, "Mô hình phân vùng U²-Net 320×320", "", "ONNX (*.onnx)")
+            if not path:
+                return
+            if QMessageBox.question(self, "Thử mô hình", "Chỉ mở tệp từ nguồn bạn tin cậy. Mô hình dùng dự phòng trong phiên này và luôn cần duyệt kết quả. Tiếp tục?", defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                from studio.resources.manager import has_ai
+                if not has_ai():
+                    raise RuntimeError("Cài ONNX Runtime từ Quản lý mô hình trước.")
+                models.attach(path)
+            except Exception as exc:
+                QMessageBox.warning(self, "Không nạp được mô hình", str(exc))
+                return
+            self.cb_model.setItemText(self.cb_model.findData("manage"), "Gỡ khỏi phiên · " + models.extra.path.name)
+            if self._mode_index != 0:
+                self.cb_model.setCurrentIndex(0)
+                return
+        self.on_options_changed()
+
+    def request_detect(self, i: int):
+        if not 0 <= i < len(self.items):
+            return
+        it = self.items[i]
+        if it.cands is not None or it.detecting:
+            return
+        if self._model_key()=="manual" and not self.chk_full.isChecked():
+            it.cands = []
+            it.notes = ["Kéo góc hoặc cạnh để đặt khung."]
+            return
+        try:
+            custom = self.read_options()[2]
+        except (DocumentScanError, ValueError):
+            custom = None
+        it.detecting = True
+        tmpl = self.cb_tmpl.currentText()
+        model = self._model_key()
+        sid = self.sid
+        gen = self._config_generation
+
+        detector = 'isnet' if model=='auto' and self.chk_isnet.isChecked() else model
+        fut = self.pool.submit(_detect_job, it.path, tmpl, detector, it.rot, self.chk_full.isChecked(), custom)
+        fut.rot = it.rot
+        fut.add_done_callback(
+            lambda f, idx=i, t=tmpl, m=model, s=sid, g=gen: self._sig.detected.emit(s, g, idx, t, m, f)
+        )
+
+    def on_detected(self, sid: int, generation: int, i: int, tmpl: str, model: str, fut):
+        if sid != self.sid or i >= len(self.items):
+            return
+        it = self.items[i]
+        it.detecting = False
+
+        stale = (
+            generation != self._config_generation
+            or tmpl != self.cb_tmpl.currentText()
+            or model != self._model_key()
+            or fut.rot != it.rot
+        )
+        if stale:
+            it.cands = None
+            if i == self.idx or self.auto_running:
+                self.request_detect(i)
+            return
+
+        try:
+            cands, notes = fut.result()
+        except Exception as exc:
+            cands, notes = [], [f"Lỗi: {exc}"]
+
+        it.cands = cands
+        it.notes = notes
+        if document_group(cands) and it.state == "new":
+            it.state = "review"
+            self.refresh_row(i)
+        if cands and not it.touched:
+            it.quad = cands[0].quad.copy()
+            it.sel = 0
+
+        if i == self.idx:
+            self.canvas.graph = getattr(notes, "graph", None)
+            self.canvas.quad = it.quad
+            if self.canvas.graph and not it.touched:
+                self.canvas.refit()
+            self.canvas.cands = it.cands or []
+            self.canvas.sel = it.sel
+            self.canvas.update()
+            self.update_info()
+            self.update_preview()
+            if cands:
+                bad = ("  ⚠ " + cands[0].issues[0][1]) if cands[0].issues else ""
+                self._emit_status(f"Khung tự động: {cands[0].method} điểm {cands[0].adj:.2f}{bad}")
+            else:
+                self._emit_status("Không tìm được khung tự động - kéo 4 góc bằng tay.")
+
+        if self.auto_running:
+            self.auto_step(i)
+            self.check_auto_done()
+
+    def goto(self, i: int):
+        if not 0 <= i < len(self.items):
+            return
+        self.idx = i
+        self.split_documents.hide()
+        it = self.items[i]
+        self._emit_status(f"Đang mở {it.path.name}...")
+        try:
+            self.cur_img = read_rotated(it.path, it.rot)
+        except DocumentScanError as exc:
+            it.state = "error"
+            self.cur_img = None
+            self.canvas.set_image_data(None, None, [], -1)
+            self.refresh_row(i)
+            self._emit_status(f"Không mở được {it.path.name}: {exc}")
+            return
+
+        if it.quad is None:
+            if it.cands:
+                it.quad, it.sel = it.cands[0].quad.copy(), 0
+            else:
+                it.quad, it.sel = default_quad(self.cur_img.shape, _expected_aspect(self.cb_tmpl.currentText())), -1
+
+        for k in (i, i + 1):
+            self.request_detect(k)
+
+        self.canvas.graph = getattr(it.notes,"graph",None)
+        self.canvas.set_image_data(self.cur_img, it.quad, it.cands or [], it.sel)
+        self.update_info()
+        self.update_preview()
+        self._select_table_row_for_item(i)
+        self.canvas.setFocus()
+
+    def split_current(self):
+        it = self.cur
+        if not it or self.auto_running or not document_group(it.cands) or it.out:
+            self._emit_status("Dừng xử lý loạt và chọn ảnh nhiều tài liệu chưa lưu.")
+            return
+        # Preserve a hand-adjusted frame only when it still matches a single region.
+        quads = [candidate.quad.copy() for candidate in it.cands]
+        if it.touched and it.quad is not None:
+            matches = [i for i, q in enumerate(quads) if quad_iou(it.quad, q) > .5]
+            if len(matches) != 1:
+                self._emit_status("Khung đã chỉnh chưa khớp một tài liệu. Chọn lại khung bằng phím số.")
+                return
+            quads[matches[0]] = it.quad.copy()
+        group_id = uuid4().hex
+        rows = [CropItem(it.path, group_id=group_id, group_size=len(quads), state="review", quad=q, cands=[], touched=True,
+                         rot=it.rot, document=n, notes=[f"Tài liệu {n}/{len(quads)} · kiểm tra trước khi lưu"])
+                for n, q in enumerate(quads, 1)]
+        # Pending jobs carry old row numbers. Invalidate them before moving the queue.
+        self.sid += 1
+        for item in self.items:
+            item.detecting = False
+        self.items[self.idx:self.idx + 1] = rows
+        self.cb_filter.setCurrentIndex(0)
+        self.rebuild_table()
+        self.refresh_progress()
+        self.goto(self.idx)
+        self._emit_status(f"Đã tách {len(rows)} tài liệu. F2 lưu từng ảnh, W bỏ qua.")
+
+    def rotate_image(self, deg: int):
+        it = self.cur
+        if it is None or self.cur_img is None:
+            return
+        it.rot = (it.rot + deg) % 360
+        if it.document:
+            h, w = self.cur_img.shape[:2]
+            q = it.quad.copy()
+            for _ in range((deg // 90) % 4):
+                q = np.column_stack((h - 1 - q[:, 1], q[:, 0]))
+                h, w = w, h
+            it.quad = order_points(q)
+            it.state = "review"
+            self.refresh_row(self.idx)
+            self.goto(self.idx)
+            return
+        it.quad, it.cands, it.notes = None, None, []
+        it.sel, it.touched, it.state = -1, False, "new"
+        self.refresh_row(self.idx)
+        self.goto(self.idx)  # đọc lại ảnh đã xoay và tìm khung mới
+
+
+    def rebuild_table(self):
+        mode = self.cb_filter.currentText()
+        allowed = {
+            "Tất cả": None,
+            "Cần duyệt": {"review"},
+            "Đã cắt": {"done", "auto"},
+            "Chưa xem": {"new"},
+            "Lỗi": {"error"},
+        }[mode]
+
+        self._table_sync = True
+        try:
+            self.table.setRowCount(0)
+            for i, it in enumerate(self.items):
+                if allowed is not None and it.state not in allowed:
+                    continue
+                r = self.table.rowCount()
+                self.table.insertRow(r)
+                n_item = QTableWidgetItem(str(i + 1))
+                n_item.setData(Qt.ItemDataRole.UserRole, i)
+                prefix = f"[{it.document}] " if it.document else ""
+                name_item = QTableWidgetItem(prefix + it.path.name)
+                name_item.setToolTip(prefix + str(it.path))
+                name_item.setData(Qt.ItemDataRole.UserRole, i)
+                st_item = QTableWidgetItem(STATE_TEXT[it.state])
+                st_item.setData(Qt.ItemDataRole.UserRole, i)
+                st_item.setToolTip(STATE_TEXT[it.state])
+                self.table.setItem(r, 0, n_item)
+                self.table.setItem(r, 1, name_item)
+                self.table.setItem(r, 2, st_item)
+        finally:
+            self._table_sync = False
+        self._select_table_row_for_item(self.idx)
+
+    def _select_table_row_for_item(self, item_idx: int):
+        if item_idx < 0:
+            return
+        self._table_sync = True
+        try:
+            for r in range(self.table.rowCount()):
+                it_cell = self.table.item(r, 0)
+                if it_cell and it_cell.data(Qt.ItemDataRole.UserRole) == item_idx:
+                    self.table.selectRow(r)
+                    self.table.scrollToItem(it_cell)
+                    break
+        finally:
+            self._table_sync = False
+
+    def on_table_select(self):
+        if self._table_sync:
+            return
+        rows = self.table.selectionModel().selectedRows()
+        if rows:
+            item_idx = self.table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
+            if isinstance(item_idx, int) and item_idx != self.idx:
+                self.goto(item_idx)
+
+    def advance(self):
+        n = len(self.items)
+        for off in range(1, n + 1):
+            j = (self.idx + off) % n
+            if self.items[j].state in ("new", "review", "error"):
+                self.goto(j)
+                return
+        self._emit_status("Đã xử lý hết tất cả ảnh.")
+
+    def skip(self):
+        if self.cur is None:
+            return
+        self.cur.state = "skip"
+        self.refresh_row(self.idx)
+        self.advance()
+
+    def jump_review(self):
+        n = len(self.items)
+        for off in range(1, n + 1):
+            j = (self.idx + off) % n
+            if self.items[j].state == "review":
+                self.goto(j)
+                return
+        self._emit_status("Không còn ảnh nào cần duyệt.")
+
+    def refresh_row(self, i: int):
+        it = self.items[i]
+        for r in range(self.table.rowCount()):
+            cell = self.table.item(r, 0)
+            if cell and cell.data(Qt.ItemDataRole.UserRole) == i:
+                st_item = self.table.item(r, 2)
+                if st_item:
+                    st_item.setText(STATE_TEXT[it.state])
+                    st_item.setToolTip(STATE_TEXT[it.state])
+                break
+        self.refresh_progress()
+
+    def refresh_progress(self):
+        c = {k: 0 for k in STATE_TEXT}
+        for it in self.items:
+            c[it.state] += 1
+        self.batch_progress.setRange(0, max(1, len(self.items)))
+        self.batch_progress.setValue(len(self.items) - c["new"])
+        self.lbl_progress.setText(
+            f"Đã cắt {c['done'] + c['auto']}/{len(self.items)} · cần duyệt {c['review']}\nBỏ qua {c['skip']} · lỗi {c['error']}"
+        )
+
+    def update_info(self):
+        it = self.cur
+        if it is None or self.cur_img is None:
+            self.lbl_info.setText("")
+            return
+        multiple = document_group(it.cands)
+        self.split_documents.setVisible(multiple and not it.out)
+        if multiple:
+            self.split_documents.setText(f"Tách {len(it.cands)} tài liệu để duyệt")
+        H, W = self.cur_img.shape[:2]
+        fm = self.lbl_info.fontMetrics()
+        short_name = fm.elidedText(it.path.name, Qt.TextElideMode.ElideMiddle, 220)
+        lines = [f"{self.idx + 1}/{len(self.items)}  {short_name}  ({W}x{H}px)"]
+        if it.cands is None:
+            lines.append("Đang tìm khung tự động..." if it.detecting else "Chưa tìm khung.")
+        elif not it.cands:
+            lines.append("Khung chờ chỉnh tay" if not it.touched else "Đã chỉnh tay")
+            lines += it.notes[:2]
+        else:
+            for k, cd in enumerate(it.cands[:6]):
+                mark = "►" if k == it.sel else "  "
+                warn = " ⚠" if cd.issues else ""
+                lines.append(f"{mark}{k + 1}. {cd.method} điểm {cd.adj:.2f}{warn}")
+            selected = it.cands[it.sel if 0 <= it.sel < len(it.cands) else 0]
+            if selected.source == "document":
+                f = selected.feats
+                lines.append(f"Vùng {f['box_score']:.0%} · Khớp khung {f['agreement']:.0%} · Cạnh yếu nhất {f['min_support']:.0%}")
+            lines += [f"⚠ {msg}" for _, msg in selected.issues]
+            lines += it.notes[:2]
+        if it.touched and it.sel == -1:
+            lines.append("Khung: bạn tự chỉnh")
+        if it.quad is not None:
+            tmpl = self.cb_tmpl.currentText()
+            iss = quad_issues(it.quad, self.cur_img.shape, _expected_aspect(tmpl), tmpl)
+            lines += ["Ngoài ảnh sẽ được bù trắng" if k=="outside" else f"⚠ {t}" for k,t in iss]
+        self.lbl_info.setText("\n".join(lines))
+        attention = any("⚠" in line for line in lines)
+        self.details.setText("Phân tích khung · cần duyệt" if attention else "Phân tích khung")
+
+    def update_preview(self):
+        it = self.cur
+        if it is None or it.quad is None or self.cur_img is None:
+            self.lbl_res_preview.setText("Chưa có khung cắt")
+            return
+        try:
+            _, margin, target = self.read_options()
+            quad = expand_quad(it.quad, 0 if np.allclose(it.quad, full_quad(self.cur_img.shape), atol=2) else margin)
+            tmpl = self.cb_tmpl.currentText()
+            if target:
+                s = 420.0 / max(target)
+                res = crop_and_warp(
+                    self.cur_img,
+                    quad,
+                    tmpl,
+                    100,
+                    adjustments=self.adjust_params(),
+                    target_size=(max(2, int(target[0] * s)), max(2, int(target[1] * s))),
+                )
+            else:
+                res = crop_and_warp(self.cur_img, quad, tmpl, 100, adjustments=self.adjust_params())
+        except (DocumentScanError, cv2.error, ValueError) as exc:
+            self.lbl_res_preview.setText(str(exc))
+            return
+
+        pm = bgr_to_qpixmap(res)
+        if pm:
+            scaled = pm.scaled(
+                max(60, self.lbl_res_preview.width() - 8),
+                max(60, self.lbl_res_preview.height() - 8),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.lbl_res_preview.setPixmap(scaled)
+
+    def undo(self):
+        if self.cur is None or not self.canvas.undo():
+            self._emit_status("Không còn bước nào để hoàn tác.")
+            return
+        self.cur.quad = self.canvas.quad
+        self.update_info()
+        self.update_preview()
+
+    def pick_candidate(self, k: int):
+        it = self.cur
+        if it is None or not it.cands or not 0 <= k < len(it.cands):
+            return
+        self.canvas.push_history()
+        it.quad = it.cands[k].quad.copy()
+        it.sel = k
+        it.touched = True
+        self.canvas.active_pt = None
+        self.canvas.set_quad_state(it.quad, k, push_hist=False)
+
+    def cycle_candidate(self, d: int):
+        it = self.cur
+        if it is None or not it.cands:
+            return
+        k = (it.sel + d) % len(it.cands) if it.sel >= 0 else (0 if d > 0 else len(it.cands) - 1)
+        self.pick_candidate(k)
+
+    def reuse_last(self):
+        it = self.cur
+        if it is None or self.cur_img is None or self.last_quad is None or self.last_shape is None:
+            self._emit_status("Chưa có khung ảnh trước để dùng lại.")
+            return
+        lh, lw = self.last_shape
+        if lh <= 0 or lw <= 0:
+            return
+        h, w = self.cur_img.shape[:2]
+        self.canvas.push_history()
+        it.quad = (self.last_quad * np.array([w / lw, h / lh], dtype=np.float32)).astype(np.float32)
+        it.touched = True
+        it.sel = -1
+        self.canvas.set_quad_state(it.quad, -1, push_hist=False)
+
+    def use_full_image(self):
+        it = self.cur
+        if it is None or self.cur_img is None:
+            return
+        self.canvas.push_history()
+        it.quad = full_quad(self.cur_img.shape)
+        it.touched = True
+        it.sel = -1
+        self.canvas.set_quad_state(it.quad, -1)
+
+    def reset_default(self):
+        it = self.cur
+        if it is None or self.cur_img is None:
+            return
+        self.canvas.push_history()
+        it.quad = default_quad(self.cur_img.shape, _expected_aspect(self.cb_tmpl.currentText()))
+        it.touched = True
+        it.sel = -1
+        self.canvas.set_quad_state(it.quad, -1, push_hist=False)
+
+    def _save_item(self, it: CropItem, img: np.ndarray, quad: np.ndarray) -> Path:
+        dpi, margin, target = self.read_options()
+        res = crop_and_warp(
+            img,
+            expand_quad(quad, 0 if np.allclose(quad, full_quad(img.shape), atol=2) else margin),
+            template_name=self.cb_tmpl.currentText(),
+            dpi=dpi,
+            target_size=target,
+            adjustments=self.adjust_params(),
+        )
+        txt = self.ed_out.text().strip()
+        out_dir = Path(txt) if txt else it.path.parent / "cropped"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        suffix = f"_doc{it.document:02d}" if it.document else ""
+        out = unique_output_path(out_dir / f"{it.path.stem}{suffix}_cropped.jpg")
+        write_image(out, res, dpi=dpi)
+        try:
+            remember_crop(out, template=self.cb_tmpl.currentText(), dpi=dpi)
+        except (OSError, sqlite3.Error):
+            logging.getLogger(__name__).warning("Đã lưu ảnh nhưng không ghi được nhật ký xuất.")
+        it.out = out
+        if self.on_saved:
+            self.on_saved(out)
+        return out
+
+    def crop_save(self):
+        if self.auto_running:
+            self._emit_status("Đang xử lý loạt. Nhấn Esc để dừng trước khi cắt riêng.")
+            return
+        it = self.cur
+        if it is None or self.cur_img is None or it.quad is None:
+            self._emit_status("Chưa có ảnh.")
+            return
+        try:
+            if self._model_key() != "manual" and not it.cands and not it.touched:
+                self._emit_status("Chưa có khung nhận diện. Hãy kéo góc hoặc chọn Cả ảnh trước khi lưu.")
+                return
+            out = self._save_item(it, self.cur_img, it.quad)
+        except (DocumentScanError, cv2.error, OSError, ValueError) as exc:
+            self._emit_status(f"Lỗi lưu: {exc}")
+            return
+        it.state = "done"
+        self.split_documents.hide()
+        log_note = ""
+        if self.chk_log.isChecked():
+            try:
+                log_training_sample(DATASET_DIR, it.path, self.cur_img, it.quad,
+                                    template=self.cb_tmpl.currentText(), touched=it.touched,
+                                    cands=it.cands or [], model_key=self._model_key(),
+                                    group_id=it.group_id, group_size=it.group_size,
+                                    document=it.document, rotation=it.rot)
+            except Exception as exc:  # lỗi ghi dữ liệu không được chặn việc cắt ảnh
+                log_note = f" (không ghi được dữ liệu huấn luyện: {exc})"
+        self.last_quad = it.quad.copy()
+        self.last_shape = self.cur_img.shape[:2]
+        self.refresh_row(self.idx)
+        self._emit_status(f"Đã lưu {out.name}{log_note}")
+        self.advance()
+
+    def start_auto(self):
+        if self.chk_isnet.isChecked() and not self.chk_full.isChecked():
+            self._emit_status("Bỏ chọn Chỉ thử IS-Net để xử lý loạt.")
+            return
+        if not self.btn_auto.isEnabled() and self._model_key() in ("auto", "document"):
+            self._emit_status("Bật cả YOLO11 và DocAligner để xử lý loạt tài liệu.")
+            return
+        if self._model_key() not in ("auto", "document"):
+            self._emit_status("Chọn Tự động để xử lý loạt.")
+            return
+        if not self.items:
+            self._emit_status("Chưa nạp ảnh.")
+            return
+        try:
+            self.read_options()
+        except DocumentScanError as exc:
+            self._emit_status(str(exc))
+            return
+        self.auto_running = True
+        self.btn_auto.setEnabled(False)
+        self.btn_stop_auto.setEnabled(True)
+        self._emit_status(f"Đang tự động: chỉ lưu ảnh có khung không lỗi và điểm ≥ {self.threshold():.2f} (nhấn Esc để dừng).")
+        for i, it in enumerate(self.items):
+            if not self.auto_running:
+                break
+            if it.state == "new":
+                self.request_detect(i)
+        for i, it in enumerate(self.items):
+            if not self.auto_running:
+                break
+            if it.state == "new" and it.cands is not None:
+                self.auto_step(i, check=False)
+        self.check_auto_done()
+
+    def stop_auto(self):
+        if not self.auto_running:
+            return
+        self.auto_running = False
+        self.refresh_model_state()
+        self.btn_stop_auto.setEnabled(False)
+        self._emit_status("Đã dừng chạy tự động hàng loạt.")
+
+    def auto_step(self, i: int, check: bool = True):
+        if not self.auto_running:
+            return
+        it = self.items[i]
+        if it.state == "new" and it.cands is not None:
+            if it.touched:
+                it.state = "review"
+                self.refresh_row(i)
+                if check:
+                    self.check_auto_done()
+                return
+            best = it.cands[0] if it.cands else None
+            if can_auto_save(best, self.threshold()):
+                try:
+                    self._save_item(it, read_rotated(it.path, it.rot), best.quad)
+                    it.state = "auto"
+                except (DocumentScanError, cv2.error, OSError, ValueError):
+                    it.state = "review"
+            else:
+                it.state = "review"
+            self.refresh_row(i)
+        if check:
+            self.check_auto_done()
+
+    def check_auto_done(self):
+        if not self.auto_running:
+            return
+        if any(it.state == "new" and it.cands is None for it in self.items):
+            return
+        self.auto_running = False
+        self.refresh_model_state()
+        self.btn_stop_auto.setEnabled(False)
+        c = {k: sum(1 for it in self.items if it.state == k) for k in STATE_TEXT}
+        self._emit_status(f"Tự động xong: lưu {c['auto']} ảnh, còn {c['review']} ảnh cần duyệt (bấm F để tới).")
+
+    def shutdown(self):
+        self.save_crop_session()
+        self.pool.shutdown(wait=False, cancel_futures=True)
