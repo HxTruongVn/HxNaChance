@@ -113,6 +113,7 @@ class WindowManager:
         title = adapter.title
         content = getattr(self, adapter.build)()
         window = QtWorkshopWindow(workshop_id, title, content, self)
+        window.statusBar().addPermanentWidget(self.shortcut_mode.new_label(window))
         window.core_resource_paths = dict(self._core_resource_paths)
         window.apply_theme(self._stylesheet())
         self._workshop_windows[workshop_id] = window

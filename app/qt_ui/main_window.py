@@ -115,6 +115,9 @@ class QtNaChanceWindow(WindowManager, ProcessManager, PipelineController,
         if app is not None:
             app.installEventFilter(self)
         self._install_core_shortcuts_qt()
+        from .shortcut_mode import ShortcutMode
+        self.shortcut_mode = ShortcutMode(self)
+        self.status_bar.addPermanentWidget(self.shortcut_mode.label)
         self._load_runtime_report()
         self._start_workshop_watcher_qt()
 
