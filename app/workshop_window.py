@@ -85,6 +85,7 @@ class WorkshopWindow(ctk.CTkToplevel, WidgetHelpersMixin, SidePanelMixin):
         # Mỗi Workshop có side panel riêng, không dùng side panel của Core.
         self.bind("<Configure>", self._sync_side_panel_position)
         self.bind("<FocusIn>", lambda _event: self.core._window_manager.mark_active(self.workshop_id))
+        self.core._install_shortcut_mode(self)
 
     def __getattr__(self, name):
         """Legacy bridge — không phải Workshop/Core contract mới.
@@ -175,6 +176,8 @@ class WorkshopWindow(ctk.CTkToplevel, WidgetHelpersMixin, SidePanelMixin):
             border_width=1, border_color=self.COLORS["border"])
         self.status_bar.pack(side="bottom", fill="x")
         self.status_bar.pack_propagate(False)
+        ctk.CTkLabel(self.status_bar, textvariable=self.core._key_hint,
+                     font=self.F_SMALL).pack(side="right", padx=8)
         self.status = ctk.CTkLabel(
             self.status_bar, text="Sẵn sàng", font=self.F_SMALL,
             text_color=self.COLORS["text_secondary"], anchor="w")

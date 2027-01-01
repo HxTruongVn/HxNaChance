@@ -171,6 +171,10 @@ class NaChanceApp(
 
         self._build_title_bar()
         self._build_menu_bar()
+        self._single_keys = True
+        self._f8_down = False
+        self._key_hint = tk.StringVar(self, value="F8 · Phím đơn bật")
+        self._install_shortcut_mode(self)
         self._build_main_panel()
         self._refresh_title_run_state()
         # resize_grip tạo trong _build_title_bar() (TRƯỚC main_frame) —
@@ -909,6 +913,35 @@ class NaChanceApp(
         new_h = max(200, self._resize_start_h + dy)
         self.geometry(f"{new_w}x{new_h}")
 
+    def _install_shortcut_mode(self, window):
+        # Tk toplevel bindings precede bind_all but leave native widget input alone.
+        def editing(widget):
+            return widget.winfo_class() in {"Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox"}
+
+        def refresh(event):
+            self._key_hint.set("F8 · Phím đơn tắt" if not self._single_keys else
+                               "F8 · Đang nhập" if editing(event.widget) else "F8 · Phím đơn bật")
+
+        def pressed(event):
+            if event.state & 0x2000D:
+                return
+            if event.keysym == "F8":
+                if not self._f8_down:
+                    self._f8_down = True
+                    self._single_keys = not self._single_keys
+                    refresh(event)
+                return "break"
+            if len(event.char) == 1 and (editing(event.widget) or not self._single_keys):
+                return "break"
+
+        def released(event):
+            self._f8_down = False
+
+        window.bind("<KeyPress>", pressed, add="+")
+        window.bind("<KeyRelease-F8>", released, add="+")
+        window.bind("<FocusOut>", released, add="+")
+        window.bind("<FocusIn>", refresh, add="+")
+
     def _build_status_bar(self):
         """Build the fixed bottom status bar shared by the Core window."""
         self.status_bar = ctk.CTkFrame(
@@ -916,6 +949,8 @@ class NaChanceApp(
             border_width=1, border_color=self.COLORS['border'])
         self.status_bar.pack(side="bottom", fill="x")
         self.status_bar.pack_propagate(False)
+        ctk.CTkLabel(self.status_bar, textvariable=self._key_hint,
+                     font=self.F_SMALL).pack(side="right", padx=8)
         self.status = ctk.CTkLabel(
             self.status_bar, text="Sẵn sàng", font=self.F_SMALL,
             text_color=self.COLORS['text_secondary'], anchor="w")
